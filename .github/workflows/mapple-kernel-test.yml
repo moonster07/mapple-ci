@@ -1,6 +1,3 @@
-# Test build of the Open Mapple kernel (realme 8i / spaced, MT6781) on a GitHub macOS runner.
-# Put this file at .github/workflows/mapple-kernel-test.yml in a new PUBLIC repo, then
-# Actions -> mapple-kernel-test -> Run workflow. It builds ONLY the kernel target.
 name: mapple-kernel-test
 
 on:
@@ -37,6 +34,14 @@ jobs:
           repo init -u https://github.com/open-mapple/manifest -b main --depth=1 --no-clone-bundle
           repo sync -c --no-tags -j4 build/mapple vendor/mapple kernel/mediatek/common kernel/mediatek/mt6781 device/realme/spaced
           du -sh . .repo
+
+      - name: Install KDK 13.5 (22G74)
+        run: |
+          curl -fL --retry 3 -o /tmp/KDK.dmg https://github.com/dortania/KdkSupportPkg/releases/download/22G74/Kernel_Debug_Kit_13.5_build_22G74.dmg
+          hdiutil attach /tmp/KDK.dmg
+          sudo installer -pkg '/Volumes/Kernel Debug Kit/KernelDebugKit.pkg' -target /
+          hdiutil detach '/Volumes/Kernel Debug Kit'
+          ls -la /Library/Developer/KDKs
 
       - name: Build kernel (Xcode from the runner, not 15.4)
         run: |
