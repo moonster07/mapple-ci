@@ -89,7 +89,7 @@ jobs:
               print("patched:", p)
           EOF
 
-            - name: Add MT6768 machine config to the common kernel
+      - name: Add MT6768 machine config to the common kernel
         run: |
           cd open-mapple/kernel/mediatek/common
           cp config/MASTER.arm64.mt6781 config/MASTER.arm64.mt6768
