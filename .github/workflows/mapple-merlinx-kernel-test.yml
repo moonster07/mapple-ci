@@ -110,7 +110,26 @@ jobs:
               p.write_text(s)
               print("patched MakeInc.def")
           EOF
-          grep -n 'MT6768' makedefs/MakeInc.def
+          python3 - <<'EOF'
+          import pathlib
+          # The common kernel keeps three MT6781-only paths: plain arm64 (no pointer auth),
+          # BearSSL AES includes, and the built-in pthread + HFS provider. MT6768 needs all three.
+          new = "ifneq (,$(filter MT6781 MT6768,$(CURRENT_MACHINE_CONFIG)))"
+          for rel, old in [
+              ("makedefs/MakeInc.def", "ifneq ($(CURRENT_MACHINE_CONFIG),MT6781)"),
+              ("libkern/conf/Makefile.template", "ifeq ($(CURRENT_MACHINE_CONFIG),MT6781)"),
+              ("bsd/conf/Makefile.template", "ifeq ($(CURRENT_MACHINE_CONFIG),MT6781)"),
+          ]:
+              p = pathlib.Path(rel)
+              s = p.read_text()
+              if new in s:
+                  print("already patched:", p)
+                  continue
+              assert old in s, p
+              p.write_text(s.replace(old, new, 1))
+              print("patched:", p)
+          EOF
+          grep -n 'MT6768' makedefs/MakeInc.def libkern/conf/Makefile.template bsd/conf/Makefile.template
 
       - name: Install KDK 13.5 (22G74)
         run: |
