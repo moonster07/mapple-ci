@@ -1,0 +1,56 @@
+# Test build of the Open Mapple kernel (realme 8i / spaced, MT6781) on a GitHub macOS runner.
+# Put this file at .github/workflows/mapple-kernel-test.yml in a new PUBLIC repo, then
+# Actions -> mapple-kernel-test -> Run workflow. It builds ONLY the kernel target.
+name: mapple-kernel-test
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  kernel:
+    runs-on: macos-15
+    timeout-minutes: 240
+    steps:
+      - name: Show runner tools and disk
+        run: |
+          uname -a
+          sw_vers
+          xcode-select -p
+          xcodebuild -version
+          ls /Applications | grep -i xcode
+          df -h /
+          sysctl -n hw.ncpu hw.memsize
+
+      - name: Install repo tool
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo > "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.email "ci@example.com"
+          git config --global user.name "ci"
+
+      - name: Sync Open Mapple (kernel, device and build only)
+        run: |
+          mkdir open-mapple && cd open-mapple
+          repo init -u https://github.com/open-mapple/manifest -b main --depth=1 --no-clone-bundle
+          repo sync -c --no-tags -j4 build/mapple vendor/mapple kernel/mediatek/common kernel/mediatek/mt6781 device/realme/spaced
+          du -sh . repo
+
+      - name: Build kernel (Xcode from the runner, not 15.4)
+        run: |
+          cd open-mapple
+          . build/envsetup.sh
+          lunch mapple_spaced_single-userdebug
+          mka kernel XCODE15_DEVELOPER_DIR="$(xcode-select -p)"
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-build-log
+          path: |
+            open-mapple/out/target/product/spaced/obj/kernel/build.log
+            open-mapple/out/target/product/spaced/kernel
+          if-no-files-found: warn
