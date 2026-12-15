@@ -1,8 +1,8 @@
-# First build test of the Open Mapple kernel for the Xiaomi Redmi Note 9 (merlinx, MT6768)
+# Kernel build test of the Open Mapple kernel for the Xiaomi Redmi Note 9 (merlinx, MT6768)
 # on a GitHub macOS runner. Put this file at .github/workflows/mapple-merlinx-kernel-test.yml
-# in your PUBLIC mapple-ci repo, then Actions -> mapple-merlinx-kernel-test -> Run workflow.
-# It builds ONLY the kernel. For now the MT6781 SoC layer stands in for MT6768: this run checks
-# the new device files, the new SoC directory and the MT6768 machine config.
+# in the PUBLIC mapple-ci repo, then Actions -> mapple-merlinx-kernel-test -> Run workflow.
+# It builds ONLY the kernel. The MT6768 SoC layer is still the MT6781 layer with the MT6768
+# values that are known so far; it is not a merlinx kernel yet.
 name: mapple-merlinx-kernel-test
 
 on:
@@ -37,16 +37,16 @@ jobs:
           mkdir open-mapple && cd open-mapple
           repo init -u https://github.com/open-mapple/manifest -b main --depth=1 --no-clone-bundle
           repo sync -c --no-tags -j4 build/mapple vendor/mapple kernel/mediatek/common
-          # FIRST TEST ONLY: the MT6768 SoC layer is not written yet. Clone the MT6781 layer into
-          # the mt6768 directory, so the build path for the new phone can be tested.
+          # The MT6768 SoC layer is not written from scratch yet: take the MT6781 layer and
+          # change it in the next step (MT6768 values where the LineageOS mt6768 sources give them).
           git clone --depth 1 https://github.com/open-mapple/xnu_kernel_mediatek_mt6781 kernel/mediatek/mt6768
           mkdir -p device/xiaomi/merlinx/configs
           python3 - <<'EOF'
           import pathlib
           d = pathlib.Path("device/xiaomi/merlinx")
           (d / "device.conf").write_text(
-              "# Xiaomi Redmi Note 9 (merlinx, MediaTek MT6768). First build test: the kernel only.\n"
-              "# A skeleton: replace the values with merlinx's own as the port goes on.\n"
+              "# Xiaomi Redmi Note 9 (merlinx, MediaTek MT6768 / Helio G85).\n"
+              "# Kernel build test only: adt.py, pull-firmware.sh and the loader flags come later.\n"
               "device merlinx\n"
               "\ttitle\tRedmi Note 9 (merlinx)\n"
               "\tvendor\txiaomi\n"
@@ -57,8 +57,8 @@ jobs:
               "\tgpu\tmali\n"
               "\tdefconfig\tmerlinx_defconfig\n"
               "\tfirmware\tpull-firmware.sh\n"
-              "cmdline\tcpus=8\n"
-              "status build\tbuild-only: the kernel build is being tested; nothing has run on a merlinx yet\n")
+              "\tcmdline\tcpus=8\n"
+              "status build\tbuild-only: the kernel build is tested on CI; nothing has run on a merlinx yet\n")
           (d / "configs" / "merlinx_defconfig").write_text(
               "# Open Mapple defconfig for the Xiaomi Redmi Note 9 (merlinx, MediaTek MT6768).\n"
               "#include common_defconfig\n"
@@ -89,56 +89,286 @@ jobs:
               print("patched:", p)
           EOF
 
-      - name: Add MT6768 machine config to the common kernel
+      - name: Add the MT6768 machine config to the common kernel
         run: |
           cd open-mapple/kernel/mediatek/common
           cp config/MASTER.arm64.mt6781 config/MASTER.arm64.mt6768
           python3 - <<'EOF'
           import pathlib
-          p = pathlib.Path("makedefs/MakeInc.def")
+          import re
+
+          ROOT = pathlib.Path(".")
+          PEX = ROOT / "pexpert/pexpert/arm64"
+
+          MT6768_H = '''/*
+           * Board config for the Xiaomi Redmi Note 9 ("merlinx", MediaTek MT6768 / Helio G85):
+           * 2x Cortex-A75 + 6x Cortex-A55, ARMv8.2, no PAC.
+           *
+           * Generic ARM like BCM2837 (no APPLE_ARM64_ARCH_FAMILY: none of Apple's
+           * implementation-defined system registers exist), 16K pages and GICv3 like
+           * VMAPPLE. The GIC has two security states (GICD_TYPER SecurityExtn=1): Group 0
+           * belongs to TrustZone, so every interrupt, including the timer, is a Group 1 IRQ
+           * taken through sleh_irq().
+           */
+
+          #ifndef _PEXPERT_ARM64_MT6768_H
+          #define _PEXPERT_ARM64_MT6768_H
+
+          #define NO_MONITOR                1
+          #define NO_ECORE                  1
+
+          #define MT6768                     1
+          #define MAPPLE_MEDIATEK            1
+
+          /*
+           * All eight cores (six A55 + two A75) as one homogeneous SMP cluster:
+           * cpus=N is clamped here. Same ISA level (ARMv8.2), 64-byte lines, PSCI
+           * CPU_ON; the scheduler does not know the A75s are faster (no AMP/P-E
+           * clusters yet).
+           */
+          #define MAPPLE_SMP_MAX_CPUS         8
+
+          #define ARM_ARCH_TIMER
+          #define __ARM_ARCH__              8
+          #define __ARM_VMSA__              8
+          #define __ARM_VFP__               4
+          #define __ARM_COHERENT_CACHE__    1
+          #define __ARM_DEBUG__             7
+          #define __ARM_ENABLE_SWAP__       1
+          #define __ARM_V8_CRYPTO_EXTENSIONS__ 1
+          #define __ARM_PAN_AVAILABLE__     1
+          #define __ARM_16K_PG__            1
+
+          #define HAS_GIC_V3                1
+
+          #ifndef ASSEMBLER
+          #define PLATFORM_PANIC_LOG_DISABLED
+          #endif /* ! ASSEMBLER */
+
+          /*
+           * MT6768's device tree: the architected timer's interrupts are GIC_PPI
+           * 13/14/11/10, so the virtual timer (CNTV) is PPI 11, INTID 16 + 11 = 27.
+           * pe_fiq reads "virtual-timer-intid" from the device tree when it is there.
+           */
+          #define MAPPLE_VTIMER_INTID        27
+          #define MAPPLE_IPI_SGI             1       // SGI used for cross-CPU signals
+
+          #define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
+
+          #define GICR_PE_SIZE              0x20000 // Size of each redistributor region
+
+          /* GICv3 register definitions; see GICv3 spec (Arm IHI 0069G) */
+          #define GICD_CTLR                 0x0
+
+          /* Non-secure view of GICD_CTLR (DS=0) */
+          #define GICD_CTLR_ENABLEGRP1      0x1
+          #define GICD_CTLR_ENABLEGRP1A     0x2
+          #define GICD_CTLR_ARE_NS          0x10
+          #define GICD_CTLR_RWP             0x80000000
+
+          #define GICR_TYPER                              0x08
+          #define GICR_WAKER                              0x14
+          #define GICR_IGROUPR0                           0x10080
+          #define GICR_ISENABLER0                         0x10100
+          #define GICR_IPRIORITYR0                        0x10400
+
+          #define GICR_TYPER_AFFINITY_VALUE_SHIFT         32
+          #define GICR_TYPER_LAST                         0x10
+
+          #define GICR_WAKER_PROCESSORSLEEP               0x2
+          #define GICR_WAKER_CHILDRENASLEEP               0x4
+
+          #define ICC_CTLR_EOIMODE                        0x2
+
+          #define ICC_SRE_SRE                             0x1
+          /* End of GICv3 register definitions */
+
+          #endif /* ! _PEXPERT_ARM64_MT6768_H */
+          '''
+          (PEX / "MT6768.h").write_text(MT6768_H)
+          print("wrote", PEX / "MT6768.h")
+
+          # MT6781.h: both phones are MediaTek's line; the common kernel tests MAPPLE_MEDIATEK.
+          p = PEX / "MT6781.h"
           s = p.read_text()
-          if "MT6768" in s:
-              print("already patched")
-          else:
-              old = "SUPPORTED_ARM64_MACHINE_CONFIGS = BCM2837 T6000 T8101 T8103 VMAPPLE MT6781\n"
-              assert old in s, "supported machine configs line not found"
-              s = s.replace(old, old.rstrip("\n") + " MT6768\n", 1)
-              line = "MACHINE_FLAGS_ARM64_MT6781 = -DARM64_BOARD_CONFIG_MT6781                -march=armv8.2-a+crypto\n"
-              assert line in s, "MT6781 flags line not found"
-              # FIRST TEST ONLY: MT6768 uses the MT6781 board config (MT6781.h) as it is.
-              s = s.replace(line, line + "MACHINE_FLAGS_ARM64_MT6768 = -DARM64_BOARD_CONFIG_MT6781                -march=armv8.2-a+crypto\n", 1)
-              p.write_text(s)
-              print("patched MakeInc.def")
+          old = "#define MT6781                     1\n"
+          assert old in s and "MAPPLE_MEDIATEK" not in s
+          p.write_text(s.replace(old, old + "#define MAPPLE_MEDIATEK            1\n", 1))
+          print("MT6781.h: MAPPLE_MEDIATEK")
           EOF
           python3 - <<'EOF'
           import pathlib
-          # The common kernel keeps three MT6781-only paths: plain arm64 (no pointer auth),
-          # BearSSL AES includes, and the built-in pthread + HFS provider. MT6768 needs all three.
-          # MakeInc.def sets arm64e when the machine is NOT MT6781, so MT6768 must join the
-          # "stays plain arm64" list. The other two files are plain "machine is MT6781" tests.
-          p = pathlib.Path("makedefs/MakeInc.def")
+          import re
+
+          ROOT = pathlib.Path(".")
+          PEX = ROOT / "pexpert/pexpert/arm64"
+
+          # board_config.h: the MT6768 block, next to the MT6781 one.
+          p = PEX / "board_config.h"
           s = p.read_text()
-          new = "ifeq (,$(filter MT6781 MT6768,$(CURRENT_MACHINE_CONFIG)))"
-          if new in s:
-              print("already patched:", p)
-          else:
-              old = "ifneq ($(CURRENT_MACHINE_CONFIG),MT6781)"
-              assert old in s, p
-              p.write_text(s.replace(old, new, 1))
-              print("patched:", p)
-          new = "ifneq (,$(filter MT6781 MT6768,$(CURRENT_MACHINE_CONFIG)))"
+          old = "#endif  /* ARM64_BOARD_CONFIG_MT6781 */\n"
+          assert old in s and "MT6768" not in s
+          block = old + """
+          #ifdef ARM64_BOARD_CONFIG_MT6768
+          #include <pexpert/arm64/MT6768.h>
+
+          #define MAX_L2_CLINE                   6
+          #define MAX_CPUS                       8
+          #define MAX_CPU_CLUSTERS               1
+
+          #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+
+          #endif  /* ARM64_BOARD_CONFIG_MT6768 */
+          """
+          p.write_text(s.replace(old, block, 1))
+          print("board_config.h: MT6768 block")
+
+          # pexpert Makefile: install the new header.
+          p = PEX / "Makefile"
+          s = p.read_text()
+          old = "\tMT6781.h\n"
+          assert old in s and "MT6768.h" not in s
+          p.write_text(s.replace(old, "\tMT6781.h \\\n\tMT6768.h\n", 1))
+          print("pexpert Makefile: MT6768.h")
+
+          p = ROOT / "makedefs/MakeInc.def"
+          s = p.read_text()
+
+          # Supported machines: add MT6768.
+          old = "SUPPORTED_ARM64_MACHINE_CONFIGS = BCM2837 T6000 T8101 T8103 VMAPPLE MT6781\n"
+          assert old in s
+          s = s.replace(old, old.rstrip("\n") + " MT6768\n", 1)
+
+          # Flags for MT6768: its own board config header, plain arm64 (no PAC).
+          anchor = "MACHINE_FLAGS_ARM64_MT6781 = -DARM64_BOARD_CONFIG_MT6781                -march=armv8.2-a+crypto\n"
+          assert anchor in s
+          s = s.replace(anchor, anchor + "MACHINE_FLAGS_ARM64_MT6768 = -DARM64_BOARD_CONFIG_MT6768                -march=armv8.2-a+crypto\n", 1)
+
+          # The common kernel keeps three MediaTek-only paths: plain arm64 (no pointer auth),
+          # BearSSL AES includes, and the built-in pthread + HFS provider. MT6768 needs all three.
+          # MakeInc.def sets arm64e when the machine is NOT one of the MediaTek phones.
+          old = "ifneq ($(CURRENT_MACHINE_CONFIG),MT6781)\n"
+          assert old in s
+          s = s.replace(old, "ifeq (,$(filter MT6781 MT6768,$(CURRENT_MACHINE_CONFIG)))\n", 1)
+          p.write_text(s)
+          print("MakeInc.def: MT6768")
+
           for rel in ["libkern/conf/Makefile.template", "bsd/conf/Makefile.template"]:
-              p = pathlib.Path(rel)
+              p = ROOT / rel
               s = p.read_text()
-              if new in s:
-                  print("already patched:", p)
-                  continue
-              old = "ifeq ($(CURRENT_MACHINE_CONFIG),MT6781)"
+              old = "ifeq ($(CURRENT_MACHINE_CONFIG),MT6781)\n"
               assert old in s, p
-              p.write_text(s.replace(old, new, 1))
-              print("patched:", p)
+              p.write_text(s.replace(old, "ifneq (,$(filter MT6781 MT6768,$(CURRENT_MACHINE_CONFIG)))\n", 1))
+              print("patched:", rel)
+          EOF
+          python3 - <<'EOF'
+          import pathlib
+          import re
+
+          # 1. The common kernel tests the SoC with defined(MT6781) or ARM64_BOARD_CONFIG_MT6781.
+          #    Both phones are MediaTek's line: MT6781.h and MT6768.h define MAPPLE_MEDIATEK,
+          #    and the tests become defined(MAPPLE_MEDIATEK). MT6781 behaves as before.
+          #    (This keeps negations such as !defined(...) correct, and does not touch names
+          #    such as MT6781_CAM_MCLK_ON or _PEXPERT_ARM64_MT6781_H.)
+          pat_defined = re.compile(r"defined\s*\(\s*MT6781\s*\)")
+          pat_config = re.compile(r"defined\s*\(\s*ARM64_BOARD_CONFIG_MT6781\s*\)")
+          suffixes = {".c", ".h", ".cpp", ".cc", ".m", ".mm", ".S", ".s", ".master"}
+          files = 0
+          hits = 0
+          for path in sorted(pathlib.Path(".").rglob("*")):
+              if not path.is_file() or path.suffix not in suffixes:
+                  continue
+              s = path.read_text(encoding="utf-8", errors="surrogateescape")
+              n = pat_config.sub("defined(MAPPLE_MEDIATEK)", s)
+              n = pat_defined.sub("defined(MAPPLE_MEDIATEK)", n)
+              n = n.replace("#ifdef ARM64_BOARD_CONFIG_MT6781", "#ifdef MAPPLE_MEDIATEK")
+              if n != s:
+                  path.write_text(n, encoding="utf-8", errors="surrogateescape")
+                  files += 1
+                  hits += sum(1 for a, b in zip(s.splitlines(), n.splitlines()) if a != b)
+          print("common: MediaTek guards updated in", files, "files,", hits, "lines")
+
+          left = []
+          for path in sorted(pathlib.Path(".").rglob("*")):
+              if not path.is_file() or path.suffix not in suffixes:
+                  continue
+              s = path.read_text(encoding="utf-8", errors="surrogateescape")
+              for i, line in enumerate(s.splitlines(), 1):
+                  if ("defined" in line or "#ifdef" in line) and ("MT6781" in line or "ARM64_BOARD_CONFIG_MT6781" in line):
+                      left.append(f"{path}:{i}: {line}")
+          if left:
+              raise SystemExit("MT6781 guards left:\n" + "\n".join(left))
           EOF
           grep -n 'MT6781 MT6768' makedefs/MakeInc.def libkern/conf/Makefile.template bsd/conf/Makefile.template
+          grep -rn 'defined(MAPPLE_MEDIATEK)' . --include='*.c' --include='*.h' --include='*.cpp' --include='*.s' --include='*.master' | wc -l
+
+      - name: Adapt the MT6768 SoC layer (copied from MT6781)
+        run: |
+          cd open-mapple/kernel/mediatek/mt6768
+          python3 - <<'EOF'
+          import pathlib
+          import re
+
+          pat_defined = re.compile(r"defined\s*\(\s*MT6781\s*\)")
+          pat_config = re.compile(r"defined\s*\(\s*ARM64_BOARD_CONFIG_MT6781\s*\)")
+          for path in sorted(pathlib.Path(".").rglob("*")):
+              if not path.is_file() or path.suffix not in {".c", ".h", ".cpp"}:
+                  continue
+              s = path.read_text(encoding="utf-8", errors="surrogateescape")
+              n = pat_defined.sub("defined(MAPPLE_MEDIATEK)", s)
+              n = pat_config.sub("defined(MAPPLE_MEDIATEK)", n)
+              if n != s:
+                  path.write_text(n, encoding="utf-8", errors="surrogateescape")
+                  print("guards:", path)
+
+          p = pathlib.Path("osfmk/arm64/mt6781_cpufreq.c")
+          s = p.read_text()
+
+          # PLLs: MT6768's cpufreq_v1, mach/mt6768/mtk_cpufreq_platform.c (apmixed 0x1000c000):
+          # ARMPLL_LL_CON1 +0x21c, ARMPLL_L_CON1 +0x20c, CCIPLL_CON1 +0x22c.
+          old = "static const uint64_t kPllCon1[NDOM] = { 0x1000c204, 0x1000c214, 0x1000c2a4 };"
+          new = "static const uint64_t kPllCon1[NDOM] = { 0x1000c21c, 0x1000c20c, 0x1000c22c };"
+          assert old in s
+          s = s.replace(old, new, 1)
+
+          # Built-in OPP tables: MT6768's own, from mach/mt6768/mtk_cpufreq_opp_table.h
+          # (segment 6768) and opp_tbl_method_*_6768. {MHz, vsel, posdiv}; index 0 is fastest.
+          # vsel = (volt - 500 mV) / 6.25 mV (MT6358 Vproc); LK's tables (mp_dvfs_tbl=) still win.
+          start = s.index("static const struct mapple_opp kBuiltinLL[NOPP] = {")
+          end = s.index("enum { DOM_LL, DOM_BIG, DOM_CCI, NDOM };")
+          tables = '''static const struct mapple_opp kBuiltinLL[NOPP] = {
+          	{ 1700, 74, 2 }, { 1625, 69, 2 }, { 1500, 63, 2 }, { 1450, 61, 2 }, { 1375, 57, 2 }, { 1325, 55, 2 },
+          	{ 1275, 53, 2 }, { 1175, 48, 2 }, { 1100, 44, 2 }, { 1050, 42, 2 }, { 999, 39, 2 }, { 950, 37, 2 },
+          	{ 900, 35, 2 }, { 850, 32, 4 }, { 774, 28, 4 }, { 500, 24, 4 },
+          };
+          static const struct mapple_opp kBuiltinBig[NOPP] = {
+          	{ 2000, 94, 1 }, { 1950, 92, 1 }, { 1900, 90, 1 }, { 1850, 88, 1 }, { 1800, 85, 1 }, { 1710, 80, 1 },
+          	{ 1621, 75, 1 }, { 1532, 69, 2 }, { 1443, 64, 2 }, { 1354, 59, 2 }, { 1295, 55, 2 }, { 1176, 48, 2 },
+          	{ 1087, 43, 2 }, { 998, 37, 2 }, { 909, 32, 2 }, { 850, 28, 2 },
+          };
+          static const struct mapple_opp kBuiltinCCI[NOPP] = {
+          	{ 1187, 81, 2 }, { 1120, 64, 2 }, { 1049, 60, 2 }, { 1014, 58, 2 }, { 961, 54, 2 }, { 909, 51, 2 },
+          	{ 856, 48, 2 }, { 821, 45, 2 }, { 768, 42, 2 }, { 733, 40, 4 }, { 698, 37, 4 }, { 663, 35, 4 },
+          	{ 628, 33, 4 }, { 593, 31, 4 }, { 558, 28, 4 }, { 500, 24, 4 },
+          };
+
+          '''
+          s = s[:start] + tables + s[end:]
+          s = s.replace("#define FLOOR_IDX       14      /* LL 774, big 835, CCI 560: the lowest OPPs are not used */",
+                        "#define FLOOR_IDX       14      /* LL 774, big 909, CCI 558: the lowest OPPs are not used */", 1)
+          p.write_text(s)
+          print("mt6781_cpufreq.c: MT6768 PLLs and OPP tables")
+
+          # GPU probe (development only): MT6768's device tree: mali@13040000, mfg_cfg@13000000.
+          p = pathlib.Path("osfmk/arm64/mtk_gpu_probe.c")
+          s = p.read_text()
+          old = "#define MFGCFG          0x13fbf000ull\n#define MALI            0x13000000ull\n"
+          new = "#define MFGCFG          0x13000000ull           /* mfg_cfg@13000000 */\n#define MALI            0x13040000ull           /* mali@13040000 */\n"
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+          print("mtk_gpu_probe.c: MT6768 GPU addresses")
+          EOF
+          grep -rn 'MAPPLE_MEDIATEK' . | wc -l
 
       - name: Install KDK 13.5 (22G74)
         run: |
