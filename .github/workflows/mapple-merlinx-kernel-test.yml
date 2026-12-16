@@ -240,9 +240,14 @@ jobs:
           s = s.replace(old, old.rstrip("\n") + " MT6768\n", 1)
 
           # Flags for MT6768: its own board config header, plain arm64 (no PAC).
+          # MAPPLE_MEDIATEK must be on the command line: files such as bsd/kern/amfi_stub.c,
+          # libkern/crypto/corecrypto_sha2.c and the SoC layer test it but do not include
+          # board_config.h, so the #define in MT6768.h never reaches them.
           anchor = "MACHINE_FLAGS_ARM64_MT6781 = -DARM64_BOARD_CONFIG_MT6781                -march=armv8.2-a+crypto\n"
           assert anchor in s
-          s = s.replace(anchor, anchor + "MACHINE_FLAGS_ARM64_MT6768 = -DARM64_BOARD_CONFIG_MT6768                -march=armv8.2-a+crypto\n", 1)
+          s = s.replace(anchor,
+              "MACHINE_FLAGS_ARM64_MT6781 = -DARM64_BOARD_CONFIG_MT6781 -DMAPPLE_MEDIATEK=1 -march=armv8.2-a+crypto\n" +
+              "MACHINE_FLAGS_ARM64_MT6768 = -DARM64_BOARD_CONFIG_MT6768 -DMAPPLE_MEDIATEK=1 -march=armv8.2-a+crypto\n", 1)
 
           # The common kernel keeps three MediaTek-only paths: plain arm64 (no pointer auth),
           # BearSSL AES includes, and the built-in pthread + HFS provider. MT6768 needs all three.
