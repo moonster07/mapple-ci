@@ -361,6 +361,13 @@ jobs:
           s = s[:start] + tables + s[end:]
           s = s.replace("#define FLOOR_IDX       14      /* LL 774, big 835, CCI 560: the lowest OPPs are not used */",
                         "#define FLOOR_IDX       14      /* LL 774, big 909, CCI 558: the lowest OPPs are not used */", 1)
+
+          # Thermal: merlinx has TSCPU, not LVTS (the MT6781 sensors at 0x1100b000). Do not
+          # touch those registers at boot: mp_therm defaults to 0. mp_therm=1 still tries LVTS.
+          old = "\tunsigned th = 1;\n"
+          new = "\tunsigned th = 0;       /* MT6768 (merlinx): TSCPU, not LVTS; mp_therm=1 still tries LVTS */\n"
+          assert s.count(old) == 1
+          s = s.replace(old, new, 1)
           p.write_text(s)
           print("mt6781_cpufreq.c: MT6768 PLLs and OPP tables")
 
