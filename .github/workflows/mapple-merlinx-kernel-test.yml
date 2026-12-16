@@ -100,7 +100,7 @@ jobs:
           ROOT = pathlib.Path(".")
           PEX = ROOT / "pexpert/pexpert/arm64"
 
-          MT6768_H = '''
+          MT6768_H = '''/*
            * Board config for the Xiaomi Redmi Note 9 ("merlinx", MediaTek MT6768 / Helio G85):
            * 2x Cortex-A75 + 6x Cortex-A55, ARMv8.2, no PAC.
            *
