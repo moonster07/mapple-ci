@@ -424,6 +424,109 @@ jobs:
               "\"gpu power: %s; MFG domain status 0x%x / 0x%x, MFGPLL con0 0x%08x (rails untouched)\\n\",\n\t    down ? \"powered down again\" : \"NOT all powered down (reboot to undo)\", (rd(SPM + PWR_STATUS) >> 11) & 0xf,\n\t    (rd(SPM + PWR_STATUS_2ND) >> 11) & 0xf, rd(MFGPLL_CON0));")
           p.write_text(s)
           print("mtk_gpu_probe.c: MT6768 GPU clock, power domains and G52 identity")
+
+          # Hardware JPEG encoder (jpgenc): MT6768 values, from mt6768.dts and clk-mt6768.c /
+          # clk-mt6768-pg.c. Same JPEG register layout as MT6781.
+          p = pathlib.Path("iokit/Kernel/arm/MTKJPEGHW.cpp")
+          s = p.read_text()
+          rep(" * MT6781: the hardware JPEG encoder (jpgenc@17030000) driven with physical addresses (MTKJPEG.h).\n",
+              " * MT6768 (merlinx): the hardware JPEG encoder (jpgenc@17030000) driven with physical addresses (MTKJPEG.h).\n")
+          rep(" * Sequence validated by hand on the phone over the USB link (2026-11-05, gpu/docs/JPGENC-MT6781.md): venc_sel\n"
+              " * mux = mainpll_d3, VEN MTCMOS on (SPM VEN_PWR_CON 0x10006348: PWR_ON, PWR_ON_2ND, status bit 18 in\n"
+              " * 0x1000616C/0x10006170, CLK_DIS/ISO off, RST_B, SRAM_PDN off, SRAM ack bit 12 -> 0x0000000D), bus protection\n"
+              " * released (infracfg 0x100012AC bits 19, 31), VENC_GCON 0x17000000 |= larb, venc, jpgenc, gals (1 = on), larb7\n"
+              " * outstanding limits 5/3/1/5 and ports 9-12 (Y, CbCr, Q table, bitstream) out of the M4U (physical addresses),\n",
+              " * MT6768 values (mt6768.dts, clk-mt6768.c, clk-mt6768-pg.c): venc_sel is topckgen CLK_CFG_7 bits 18:16\n"
+              " * (5 = syspll_d3, update bit 30); VEN MTCMOS on (SPM VEN_PWR_CON 0x10006304: PWR_ON, PWR_ON_2ND, status bit 9\n"
+              " * in 0x10006180/0x10006184, CLK_DIS/ISO off, RST_B, SRAM_PDN off, SRAM ack bit 12), bus protection released\n"
+              " * (infracfg 0x100012AC bit 31, then SMI common clamp 0x140023C8 bit 4), VENC_GCON 0x17000000 SET register\n"
+              " * bits 0, 4, 8 (larb, venc, jpgenc; 1 = clock on; MT6768 has no bit 28), larb4 0x17010000 not touched yet,\n")
+          rep("#define PA_LARB7        0x17010000ull\n",
+              "#define PA_SMI_COMMON   0x14002000ull\n")
+          rep("/* topckgen */\n"
+              "#define CLK_CFG_UPDATE          0x008\n"
+              "#define CLK_CFG_9               0x0d0   /* venc_sel [2:0], set +4 / clear +8 */\n"
+              "#define CLK_CFG_9_SET           0x0d4\n"
+              "#define CLK_CFG_9_CLR           0x0d8\n"
+              "#define VENC_SEL_MAINPLL_D3     6\n"
+              "#define VENC_SEL_UPDATE         (1u << 5)\n",
+              "/* topckgen (MT6768: clk-mt6768.c) */\n"
+              "#define CLK_CFG_UPDATE          0x004\n"
+              "#define CLK_CFG_7               0x0b0   /* venc_sel bits 18:16, set +4 / clear +8 */\n"
+              "#define CLK_CFG_7_SET           0x0b4\n"
+              "#define CLK_CFG_7_CLR           0x0b8\n"
+              "#define VENC_SEL_SHIFT          16\n"
+              "#define VENC_SEL_MASK           (7u << VENC_SEL_SHIFT)\n"
+              "#define VENC_SEL_SYSPLL_D3      5       /* 0 clk26m, 1 mmpll, 2 syspll1_d2, 3 syspll_d5, 4 syspll1_d4, 5 syspll_d3, 6 univpll_d3, 7 univpll1_d2 */\n"
+              "#define VENC_SEL_UPDATE         (1u << 30)\n")
+          rep("#define SPM_PWR_STATUS          0x16c\n"
+              "#define SPM_PWR_STATUS_2ND      0x170\n"
+              "#define SPM_VEN_PWR_CON         0x348\n",
+              "#define SPM_PWR_STATUS          0x180   /* MT6768 (MT6781: 0x16c) */\n"
+              "#define SPM_PWR_STATUS_2ND      0x184\n"
+              "#define SPM_VEN_PWR_CON         0x304   /* clk-mt6768-pg.c VEN_PWR_CON */\n")
+          rep("#define VEN_STATUS_BIT          (1u << 18)\n",
+              "#define VEN_STATUS_BIT          (1u << 9)       /* VEN_PWR_STA_MASK */\n")
+          rep("/* infracfg_ao bus protection */\n"
+              "#define INFRA_TOPAXI_PROTECTEN_CLR      0x2ac\n"
+              "#define INFRA_TOPAXI_PROTECTEN_STA1     0x250\n"
+              "#define VEN_PROT_STEP2          (1u << 19)\n"
+              "#define VEN_PROT_STEP1          (1u << 31)\n"
+              "/* VENC_GCON: 1 = clock on */\n"
+              "#define VENC_CG                 0x000\n"
+              "#define VENC_CG_ON              ((1u << 0) | (1u << 4) | (1u << 8) | (1u << 28))\n"
+              "/* larb7 */\n"
+              "#define LARB_OSTD(port)         (0x200 + 4 * (port))\n"
+              "#define LARB_PORT_CTRL(port)    (0x380 + 4 * (port))\n"
+              "#define LARB_PORT_MMU_BITS      0xff01u\n",
+              "/* MT6768 bus protection: step 1 in infracfg_ao (bit 31), step 2 = SMI common clamp (bit 4) */\n"
+              "#define INFRA_TOPAXI_PROTECTEN_1_CLR    0x2ac\n"
+              "#define VEN_PROT_STEP1          (1u << 31)\n"
+              "#define SMI_COMMON_SMI_CLAMP_CLR        0x3c8\n"
+              "#define VEN_PROT_STEP2          (1u << 4)\n"
+              "/* VENC_GCON (MT6768): SET register bits 0 larb, 4 venc, 8 jpgenc; 1 = clock on */\n"
+              "#define VENC_CG_CON             0x000\n"
+              "#define VENC_CG_SET             0x004\n"
+              "#define VENC_CG_ON              ((1u << 0) | (1u << 4) | (1u << 8))\n")
+          rep("\tIOMemoryMap *topck, *infra, *spm, *gcon, *larb, *jpg;\n",
+              "\tIOMemoryMap *topck, *infra, *spm, *gcon, *smi, *jpg;\n")
+          rep("/* VEN power domain, clocks, larb7 ports: once",
+              "/* VEN power domain, clocks, SMI clamp: once")
+          rep("\t/* the parent domain (DIS, bit 21) is on whenever the display is */\n"
+              "\tif (!(rd(j->spm, SPM_PWR_STATUS) & (1u << 21))) {\n",
+              "\t/* the parent domain (DIS, bit 5 in MT6768's SPM) is on whenever the display is */\n"
+              "\tif (!(rd(j->spm, SPM_PWR_STATUS) & (1u << 5))) {\n")
+          rep("\twr(j->topck, CLK_CFG_9_CLR, 0x7);\n"
+              "\twr(j->topck, CLK_CFG_9_SET, VENC_SEL_MAINPLL_D3);\n"
+              "\twr(j->topck, CLK_CFG_UPDATE, VENC_SEL_UPDATE);\n",
+              "\twr(j->topck, CLK_CFG_7_CLR, VENC_SEL_MASK);\n"
+              "\twr(j->topck, CLK_CFG_7_SET, VENC_SEL_SYSPLL_D3 << VENC_SEL_SHIFT);\n"
+              "\twr(j->topck, CLK_CFG_UPDATE, VENC_SEL_UPDATE);\n")
+          rep("\t\twr(j->infra, INFRA_TOPAXI_PROTECTEN_CLR, VEN_PROT_STEP2);\n"
+              "\t\twr(j->infra, INFRA_TOPAXI_PROTECTEN_CLR, VEN_PROT_STEP1);\n"
+              "\t}\n"
+              "\t/* only now is 0x170xxxxx on the bus */\n"
+              "\twr(j->gcon, VENC_CG, rd(j->gcon, VENC_CG) | VENC_CG_ON);\n"
+              "\tstatic const uint32_t ostd[4] = { 5, 3, 1, 5 };\n"
+              "\tfor (uint32_t p = 9; p <= 12; p++) {\n"
+              "\t\twr(j->larb, LARB_OSTD(p), ostd[p - 9]);\n"
+              "\t\twr(j->larb, LARB_PORT_CTRL(p), rd(j->larb, LARB_PORT_CTRL(p)) & ~LARB_PORT_MMU_BITS);\n"
+              "\t}\n",
+              "\t\twr(j->smi, SMI_COMMON_SMI_CLAMP_CLR, VEN_PROT_STEP2);\n"
+              "\t\twr(j->infra, INFRA_TOPAXI_PROTECTEN_1_CLR, VEN_PROT_STEP1);\n"
+              "\t}\n"
+              "\t/* only now is 0x170xxxxx on the bus. larb4 port writes are left to LK/Android for now. */\n"
+              "\twr(j->gcon, VENC_CG_SET, VENC_CG_ON);\n")
+          rep("rd(j->gcon, VENC_CG));", "rd(j->gcon, VENC_CG_CON));")
+          rep("\tj->gcon = mapRegs(PA_VENC_GCON, 0x1000);\n"
+              "\tj->larb = mapRegs(PA_LARB7, 0x1000);\n",
+              "\tj->gcon = mapRegs(PA_VENC_GCON, 0x1000);\n"
+              "\tj->smi = mapRegs(PA_SMI_COMMON, 0x1000);\n")
+          rep("j->gcon == NULL || j->larb == NULL || j->jpg == NULL",
+              "j->gcon == NULL || j->smi == NULL || j->jpg == NULL")
+          rep("\tOSSafeReleaseNULL(j->larb);\n", "\tOSSafeReleaseNULL(j->smi);\n")
+          p.write_text(s)
+          print("MTKJPEGHW.cpp: MT6768 JPEG clock, VEN power, bus protection")
           EOF
           grep -rn 'MAPPLE_MEDIATEK' . | wc -l
 
