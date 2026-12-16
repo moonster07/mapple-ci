@@ -425,6 +425,57 @@ jobs:
           p.write_text(s)
           print("mtk_gpu_probe.c: MT6768 GPU clock, power domains and G52 identity")
 
+          # mfgcfg on MT6768 (clk-mt6768.c): one clock, BG3D (CG_CON 0x000, SET 0x004, CLR 0x008,
+          # bit 0). There are no ASYNC_CON, GLOBAL_CON, QCHANNEL_CON, BUS_IDLE, I2M or timestamp
+          # registers there (those writes came from ios-viva's VivaGPU.cpp on MT6781). Remove them.
+          p = pathlib.Path("osfmk/arm64/mtk_gpu_probe.c")
+          s = p.read_text()
+          rep(" * merlinx's Mali-G52 MC2 (MT6768) before any driver: what LK leaves (boot-arg mp_gpuprobe=1, link `gpu probe`) and the GPU\n"
+              " * powered as LK left its supply (mp_gpuprobe=2, link `gpu power`): MFG0-3 on, mfgcfg set up, GPU_ID and SHADER_PRESENT\n"
+              " * read, then its interrupts masked and the domains powered down again (MFGPLL and the rails stay as LK left them).\n"
+              " * Never a PMIC write: VGPU and VSRAM_GPU stay at LK's levels, MFGPLL at LK's 300 MHz. Anything not as expected\n"
+              " * refuses before the first write.\n"
+              " *\n"
+              " * Registers and order from MediaTek's mt6781 clock/power-domain sources and the realme 8i device tree (read for\n"
+              " * addresses and order only) and from ios-viva's VivaGPU.cpp.\n",
+              " * merlinx's Mali-G52 MC2 (MT6768) before any driver: what LK leaves (boot-arg mp_gpuprobe=1, link `gpu probe`) and the GPU\n"
+              " * powered as LK left its supply (mp_gpuprobe=2, link `gpu power`): the MFG domains on, GPU_ID and SHADER_PRESENT\n"
+              " * read, then its interrupts masked and the domains powered down again (MFGPLL and the rails stay as LK left them).\n"
+              " * Never a PMIC write: VGPU and VSRAM_GPU (MT6358) stay at LK's levels, MFGPLL at LK's 300 MHz. Anything not as\n"
+              " * expected refuses before the first write.\n"
+              " *\n"
+              " * Registers and order from MediaTek's mt6768 clock/power-domain sources, the mt6768 device tree (read for\n"
+              " * addresses and order only) and MappleGPU.cpp. MT6768's mfgcfg has one clock gate, BG3D.\n")
+          rep("/* The domains off again, MFG3 to MFG0, as MappleGPU's mfgOff without its PLL and rail steps. false: something was left on. */\n",
+              "/* The domains off again, last to first (MFG_CORE1, CORE0, MFG, ASYNC), as MappleGPU's mfgOff without its PLL and rail steps. false: something was left on. */\n")
+          rep("\twr(SPM + SPM_KEY_REG, SPM_KEY);\n\twr(MFGCFG + 0x0b4, 1);                                          /* QCHANNEL_CON */\n"
+              "\twr(MFGCFG + 0x170, 3);                                          /* BUS_IDLE_CON */\n"
+              "\tif (!poll_ms(MFGCFG + 0x178, 1u << 2, 1u << 2)) {\n"
+              "\t\tSAY(\"  GPU bus not idle (0x%08x)\\n\", rd(MFGCFG + 0x178));\n"
+              "\t}\n"
+              "\twr(MFGCFG + 0x004, 1u << 0);                                    /* CG_SET: BG3D clock off */\n",
+              "\twr(SPM + SPM_KEY_REG, SPM_KEY);\n\twr(MFGCFG + 0x004, 1u << 0);                                    /* CG_SET: BG3D clock off */\n")
+          rep("\t\t\t\t\tSAY(\"  MFG1: bus protection step %d not acknowledged (0x%08x): MFG0-1 left on\\n\", i + 1,\n",
+              "\t\t\t\t\tSAY(\"  MFG: bus protection step %d not acknowledged (0x%08x): domains left on\\n\", i + 1,\n")
+          rep("/* Step 2: the four domains on (as MediaTek's power-domain driver and MappleGPU's mtcmosOn), then mfgcfg as gpufreq sets\n"
+              " * it up, then the Mali's identity. */\n",
+              "/* Step 2: the four domains on (as MediaTek's power-domain driver and MappleGPU's mtcmosOn), then the\n"
+              " * BG3D clock on, then the Mali's identity. */\n")
+          rep("\t\twr(MFGCFG + 0x008, 1u << 0);                                    /* CG_CLR: BG3D clock */\n"
+              "\t\twr(MFGCFG + 0x020, rd(MFGCFG + 0x020) | (0xfu << 22));          /* ASYNC_CON */\n"
+              "\t\twr(MFGCFG + 0x0b0, rd(MFGCFG + 0x0b0) & ~((1u << 10) | (1u << 9)));     /* GLOBAL_CON */\n"
+              "\t\twr(MFGCFG + 0x0b4, rd(MFGCFG + 0x0b4) | (1u << 4));             /* QCHANNEL_CON */\n"
+              "\t\twr(MFGCFG + 0x0b0, rd(MFGCFG + 0x0b0) & ~((1u << 19) | (1u << 8)));\n"
+              "\t\twr(MFGCFG + 0x024, rd(MFGCFG + 0x024) | 1u);                    /* ASYNC_CON_1 */\n"
+              "\t\twr(MFGCFG + 0xf60, rd(MFGCFG + 0xf60) | 1u);                    /* I2M protector */\n"
+              "\t\twr(MFGCFG + 0x130, 1);                                          /* timestamp */\n"
+              "\t\twr(INFRA + ACP_CON, rd(INFRA + ACP_CON) | (1u << 9));\n"
+              "\t}\n",
+              "\t\twr(MFGCFG + 0x008, 1u << 0);                                    /* CG_CLR: BG3D clock */\n"
+              "\t}\n")
+          p.write_text(s)
+          print("mtk_gpu_probe.c: MT6768 mfgcfg has only the BG3D clock gate")
+
           # Hardware JPEG encoder (jpgenc): MT6768 values, from mt6768.dts and clk-mt6768.c /
           # clk-mt6768-pg.c. Same JPEG register layout as MT6781.
           p = pathlib.Path("iokit/Kernel/arm/MTKJPEGHW.cpp")
