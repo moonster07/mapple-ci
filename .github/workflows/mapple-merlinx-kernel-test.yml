@@ -100,7 +100,7 @@ jobs:
           ROOT = pathlib.Path(".")
           PEX = ROOT / "pexpert/pexpert/arm64"
 
-          MT6768_H = '''/*
+          MT6768_H = '''
            * Board config for the Xiaomi Redmi Note 9 ("merlinx", MediaTek MT6768 / Helio G85):
            * 2x Cortex-A75 + 6x Cortex-A55, ARMv8.2, no PAC.
            *
@@ -371,14 +371,59 @@ jobs:
           p.write_text(s)
           print("mt6781_cpufreq.c: MT6768 PLLs and OPP tables")
 
-          # GPU probe (development only): MT6768's device tree: mali@13040000, mfg_cfg@13000000.
+          # GPU probe (development only): MT6768 values, from the LineageOS mt6768 sources
+          # (clk-mt6768.c, clk-mt6768-pg.c, gpufreq_mt6768.c) and merlinx's device tree.
           p = pathlib.Path("osfmk/arm64/mtk_gpu_probe.c")
           s = p.read_text()
-          old = "#define MFGCFG          0x13fbf000ull\n#define MALI            0x13000000ull\n"
-          new = "#define MFGCFG          0x13000000ull           /* mfg_cfg@13000000 */\n#define MALI            0x13040000ull           /* mali@13040000 */\n"
-          assert old in s
-          p.write_text(s.replace(old, new, 1))
-          print("mtk_gpu_probe.c: MT6768 GPU addresses")
+
+          def rep(old, new, n=1):
+              global s
+              assert s.count(old) == n, old
+              s = s.replace(old, new, n)
+
+          rep("#define MFGCFG          0x13fbf000ull\n#define MALI            0x13000000ull\n",
+              "#define MFGCFG          0x13000000ull           /* mfg_cfg@13000000 */\n#define MALI            0x13040000ull           /* mali@13040000 */\n")
+          rep(" * The realme 8i's Mali-G57 MC2 before any driver:", " * merlinx's Mali-G52 MC2 (MT6768) before any driver:")
+          rep("#define TOPCK_CLK_CFG_0 0x10000040ull           /* mfg_sel bits 17:16 (1 = mfgpll), bit 23 clock off */\n#define MFGPLL_CON0     0x1000c250ull           /* bit 0 enable */\n#define MFGPLL_CON1     0x1000c254ull           /* posdiv 26:24, PCW 21:0 */\n#define MFGPLL_PWR_CON0 0x1000c25cull           /* bit 0 power on, bit 1 isolation */\n#define MFGPLL_300MHZ   0x031713b1u\n",
+              "#define TOPCK_CLK_CFG_1 0x10000050ull           /* mfg_sel bits 1:0: 0 clk26m, 1 mfgpll, 2 syspll_d3, 3 univpll_d3 */\n#define MFGPLL_CON0     0x1000c248ull           /* bit 0 enable (MT6768 APMIXED 0x1000c000, clk-mt6768.c) */\n#define MFGPLL_CON1     0x1000c24cull           /* posdiv 26:24, PCW 21:0 */\n#define MFGPLL_CON3     0x1000c254ull           /* bit 0 power on, bit 1 isolation */\n#define MFGPLL_300MHZ   0x031713b1u             /* 26 MHz * PCW / 2^14 / 8 = 300 MHz */\n")
+          rep("#define GPU_ID_G57_MC2  0x90930010u             /* Android's kbase: \"arch 9.0.9 r0p1\" */\n#define SHADERS_SPACED  0x5u                    /* cores 0 and 2 (Android: shader_present=5) */\n",
+              "#define GPU_ID_G52_MC2  0x74021000u             /* Mali-G52 r1p0, product 0x7002 = G52 */\n#define SHADERS_MC2     0x3u                    /* two shader cores (Android: shader_present=3) */\n")
+          rep("#define PWR_STATUS      0x16c\n#define PWR_STATUS_2ND  0x170\n#define MFG_PWR_CON(n)  (0x308 + 4 * (n))\n#define MFG_BIT(n)      (1u << (2 + (n)))\n",
+              "#define PWR_STATUS      0x180                  /* MT6768 (MT6781: 0x16c) */\n#define PWR_STATUS_2ND  0x184                  /* MT6768 (MT6781: 0x170) */\n/* MT6768 MFG domains in power-up order (clk-mt6768-pg.c): MFG_ASYNC, MFG, MFG_CORE0, MFG_CORE1. */\n/* SPM con offset, status bit in PWR_STATUS / PWR_STATUS_2ND, SRAM power-down bit. */\nstatic const struct { uint32_t con; uint32_t bit; bool sram; } gMfgDom[4] = {\n\t{ 0x334, 1u << 14, false },             /* MFG_ASYNC_PWR_CON */\n\t{ 0x338, 1u << 11, true },              /* MFG_PWR_CON */\n\t{ 0x34c, 1u << 12, true },              /* MFG_CORE0_PWR_CON */\n\t{ 0x310, 1u << 13, true },              /* MFG_CORE1_PWR_CON */\n};\n")
+          rep("/* MFG1's bus protection steps, set in this order before it powers off (released in reverse when it powers on) */\nstatic const struct { uint32_t set, sta, mask; } gProt[4] = {\n\t{ PROT1_SET, PROT1_STA1, 0x18000000 }, { PROT_SET, PROT_STA1, 0x00600000 },\n\t{ PROT_SET, PROT_STA1, 0x02000000 }, { PROT1_SET, PROT1_STA1, 0x20000000 },\n};\n",
+              "/* MFG's bus protection steps (clk-mt6768-pg.c, both in INFRACFG PROT, acked in PROT_STA1):\n * step 1 bit 25, step 2 bits 21 and 22. Set before MFG powers off, released in reverse. */\nstatic const struct { uint32_t set, sta, mask; } gProt[2] = {\n\t{ PROT_SET, PROT_STA1, 1u << 25 }, { PROT_SET, PROT_STA1, (1u << 21) | (1u << 22) },\n};\n")
+          rep("TOPCK_CLK_CFG_0), p0 = rd(MFGPLL_CON0), p1 = rd(MFGPLL_CON1), pp = rd(MFGPLL_PWR_CON0);",
+              "TOPCK_CLK_CFG_1), p0 = rd(MFGPLL_CON0), p1 = rd(MFGPLL_CON1), p3 = rd(MFGPLL_CON3);")
+          rep("(pp & 3) == 1 && ((ck >> 16) & 3) == 1 &&\n\t    !(ck & (1u << 23));",
+              "(p3 & 3) == 1 && (ck & 3) == 1;")
+          rep("p0, p1, pp, (ck >> 16) & 3, (ck & (1u << 23)) ? \" (off)\" : \"\", pll ?",
+              "p0, p1, p3, ck & 3, \"\", pll ?")
+          rep("con1 0x%08x pwr 0x%08x, mfg_sel %u%s: %s", "con1 0x%08x con3 0x%08x, mfg_sel %u%s: %s")
+          rep("MFG0-3 power status 0x%x / 0x%x", "MFG domain status 0x%x / 0x%x")
+          rep("on |= (st & MFG_BIT(n)) ? 1u << n : 0;\n\t\ton2 |= (st2 & MFG_BIT(n)) ? 1u << n : 0;",
+              "on |= (st & gMfgDom[n].bit) ? 1u << n : 0;\n\t\ton2 |= (st2 & gMfgDom[n].bit) ? 1u << n : 0;")
+          rep("rd(SPM + MFG_PWR_CON(0)), rd(SPM + MFG_PWR_CON(1)), rd(SPM + MFG_PWR_CON(2)),\n\t    rd(SPM + MFG_PWR_CON(3))",
+              "rd(SPM + gMfgDom[0].con), rd(SPM + gMfgDom[1].con), rd(SPM + gMfgDom[2].con),\n\t    rd(SPM + gMfgDom[3].con)")
+          rep("uint64_t con = SPM + MFG_PWR_CON(n);", "uint64_t con = SPM + gMfgDom[n].con;", 2)
+          rep("for (int i = 0; i < 4; i++) {", "for (int i = 0; i < 2; i++) {")
+          rep("\t\twr(con, rd(con) | PWR_SRAM_PDN);\n\t\tif (!poll_ms(con, PWR_SRAM_ACK, PWR_SRAM_ACK)) {\n\t\t\tSAY(\"  MFG%d: no SRAM power-down ack\\n\", n);\n\t\t}\n",
+              "\t\tif (gMfgDom[n].sram) {\n\t\t\twr(con, rd(con) | PWR_SRAM_PDN);\n\t\t\tif (!poll_ms(con, PWR_SRAM_ACK, PWR_SRAM_ACK)) {\n\t\t\t\tSAY(\"  MFG domain %d: no SRAM power-down ack\\n\", n);\n\t\t\t}\n\t\t}\n")
+          rep("\t\tif (!poll_ms(SPM + PWR_STATUS, MFG_BIT(n), 0) || !poll_ms(SPM + PWR_STATUS_2ND, MFG_BIT(n), 0)) {",
+              "\t\tif (!poll_ms(SPM + PWR_STATUS, gMfgDom[n].bit, 0) || !poll_ms(SPM + PWR_STATUS_2ND, gMfgDom[n].bit, 0)) {")
+          rep("\t\t\tif (!poll_ms(SPM + PWR_STATUS, MFG_BIT(n), MFG_BIT(n)) || !poll_ms(SPM + PWR_STATUS_2ND, MFG_BIT(n), MFG_BIT(n))) {",
+              "\t\t\tif (!poll_ms(SPM + PWR_STATUS, gMfgDom[n].bit, gMfgDom[n].bit) || !poll_ms(SPM + PWR_STATUS_2ND, gMfgDom[n].bit, gMfgDom[n].bit)) {")
+          rep("\t\t\twr(con, rd(con) & ~PWR_SRAM_PDN);\n\t\t\tif (!poll_ms(con, PWR_SRAM_ACK, 0)) {\n\t\t\t\tSAY(\"gpu power: MFG%d no SRAM ack (pwr_con 0x%08x): stopped, reboot to undo\\n\", n, rd(con));\n\t\t\t\treturn;\n\t\t\t}\n",
+              "\t\t\tif (gMfgDom[n].sram) {\n\t\t\t\twr(con, rd(con) & ~PWR_SRAM_PDN);\n\t\t\t\tif (!poll_ms(con, PWR_SRAM_ACK, 0)) {\n\t\t\t\t\tSAY(\"gpu power: MFG domain %d no SRAM ack (pwr_con 0x%08x): stopped, reboot to undo\\n\", n, rd(con));\n\t\t\t\t\treturn;\n\t\t\t\t}\n\t\t\t}\n")
+          rep("\t\t\tif (n == 1) {           /* MFG1's bus protection, released in reverse of the order it is set */\n\t\t\t\twr(INFRA + PROT1_CLR, 0x20000000);\n\t\t\t\twr(INFRA + PROT_CLR, 0x02000000);\n\t\t\t\twr(INFRA + PROT_CLR, 0x00600000);\n\t\t\t\twr(INFRA + PROT1_CLR, 0x18000000);\n\t\t\t}\n",
+              "\t\t\tif (n == 1) {           /* MFG's bus protection, released in reverse of the order it is set */\n\t\t\t\twr(INFRA + PROT_CLR, gProt[1].mask);\n\t\t\t\twr(INFRA + PROT_CLR, gProt[0].mask);\n\t\t\t}\n")
+          rep("bool ok = id == GPU_ID_G57_MC2 && sh == SHADERS_SPACED && !(cg & 1);",
+              "bool ok = id == GPU_ID_G52_MC2 && sh == SHADERS_MC2 && !(cg & 1);")
+          rep("cg, id, GPU_ID_G57_MC2, sh, SHADERS_SPACED, ok ? \"the Mali-G57 MC2 as expected\" : \"MISMATCH\");",
+              "cg, id, GPU_ID_G52_MC2, sh, SHADERS_MC2, ok ? \"the Mali-G52 MC2 as expected\" : \"MISMATCH\");")
+          rep("\"gpu power: %s; MFG0-3 status 0x%x / 0x%x, MFGPLL con0 0x%08x (rails untouched)\\n\",\n\t    down ? \"powered down again\" : \"NOT all powered down (reboot to undo)\", (rd(SPM + PWR_STATUS) >> 2) & 0xf,\n\t    (rd(SPM + PWR_STATUS_2ND) >> 2) & 0xf, rd(MFGPLL_CON0));",
+              "\"gpu power: %s; MFG domain status 0x%x / 0x%x, MFGPLL con0 0x%08x (rails untouched)\\n\",\n\t    down ? \"powered down again\" : \"NOT all powered down (reboot to undo)\", (rd(SPM + PWR_STATUS) >> 11) & 0xf,\n\t    (rd(SPM + PWR_STATUS_2ND) >> 11) & 0xf, rd(MFGPLL_CON0));")
+          p.write_text(s)
+          print("mtk_gpu_probe.c: MT6768 GPU clock, power domains and G52 identity")
           EOF
           grep -rn 'MAPPLE_MEDIATEK' . | wc -l
 
