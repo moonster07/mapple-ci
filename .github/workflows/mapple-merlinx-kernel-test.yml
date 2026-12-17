@@ -104,6 +104,15 @@ jobs:
           p.write_text(s.replace(old, old + "#define MAPPLE_MEDIATEK            1\n", 1))
           print("MT6781.h: MAPPLE_MEDIATEK")
 
+          # xnu-12377 moved kmem_alloc_contig() and the KMA_* flags to vm/vm_kern_xnu.h.
+          p = pathlib.Path("kernel/mediatek/common/bsd/dev/mtk_ufs.c")
+          s = p.read_text()
+          if "#include <vm/vm_kern_xnu.h>" not in s:
+              old = "#include <vm/vm_kern.h>\n"
+              assert old in s, "vm_kern.h include not found in mtk_ufs.c"
+              p.write_text(s.replace(old, old + "#include <vm/vm_kern_xnu.h>\n", 1))
+              print("mtk_ufs.c: added vm_kern_xnu.h include")
+
           # MAPPLE_MEDIATEK on the command line (tests outside board_config.h need it), and the
           # MediaTek-only build paths: plain arm64, built-in pthread and HFS.
           p = pathlib.Path("kernel/mediatek/common/makedefs/MakeInc.def")
