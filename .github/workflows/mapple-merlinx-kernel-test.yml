@@ -87,6 +87,15 @@ jobs:
           p.write_text(s)
           print("mka.sh: MACOS_VERSION=26.5, KDK 26.5 (25F71)")
 
+          # This build is spaced (MT6781) only: drop MT6768.h from the header list until the
+          # merlinx step writes that file.
+          p = pathlib.Path("kernel/mediatek/common/pexpert/pexpert/arm64/Makefile")
+          s = p.read_text()
+          old = "\tMT6781.h \\\n\tMT6768.h\n"
+          if old in s:
+              p.write_text(s.replace(old, "\tMT6781.h\n", 1))
+              print("pexpert Makefile: MT6768.h removed for the spaced build")
+
           # MT6781.h: both phones are MediaTek's line; the common kernel tests MAPPLE_MEDIATEK.
           p = pathlib.Path("kernel/mediatek/common/pexpert/pexpert/arm64/MT6781.h")
           s = p.read_text()
