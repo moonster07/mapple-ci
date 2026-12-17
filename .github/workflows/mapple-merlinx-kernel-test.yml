@@ -113,6 +113,25 @@ jobs:
               p.write_text(s.replace(old, old + "#include <vm/vm_kern_xnu.h>\n", 1))
               print("mtk_ufs.c: added vm_kern_xnu.h include")
 
+          # xnu-12377 dropped config_sched_traditional/multiq: CONFIG_SCHED_TIMESHARE_CORE was
+          # never set, so struct run_queue stayed incomplete in sched.h.
+          p = pathlib.Path("kernel/mediatek/common/config/MASTER.arm64.mt6781")
+          s = p.read_text()
+          old = "config_sched_traditional config_sched_multiq"
+          assert old in s, "old scheduler selectors not found"
+          p.write_text(s.replace(old, "config_sched_timeshare_core", 1))
+          print("MASTER.arm64.mt6781: config_sched_timeshare_core")
+
+          # xnu-12377 removed nspace_snapshot_event(); HFS staged still calls it. No-op stub.
+          p = pathlib.Path("kernel/mediatek/common/bsd/sys/fsctl.h")
+          s = p.read_text()
+          if "nspace_snapshot_event" not in s:
+              old = "#define NSPACE_REARM_NO_ARG ((void *)1)\n"
+              assert old in s, "NSPACE_REARM_NO_ARG not found"
+              stub = "static inline int nspace_snapshot_event(struct vnode *vp, int64_t ctime, uint64_t op_type, void *arg) { (void)vp; (void)ctime; (void)op_type; (void)arg; return 0; }\n"
+              p.write_text(s.replace(old, old + stub, 1))
+              print("fsctl.h: nspace_snapshot_event stub")
+
           # MAPPLE_MEDIATEK on the command line (tests outside board_config.h need it), and the
           # MediaTek-only build paths: plain arm64, built-in pthread and HFS.
           p = pathlib.Path("kernel/mediatek/common/makedefs/MakeInc.def")
