@@ -71,6 +71,191 @@ jobs:
           EOF
           cat device/xiaomi/merlinx/device.conf
 
+      - name: Write the merlinx device files (ADT and MT6768 SoC table)
+        run: |
+          mkdir -p device/xiaomi/merlinx/configs build/mapple/tools/soc
+          cat > device/xiaomi/merlinx/device.conf <<'EOF_MERLINX_CONF'
+          # The Xiaomi Redmi Note 9 (merlinx). Its SoC layer is kernel/mediatek/mt6768 (MT6781 layer, MT6768 values).
+          device merlinx
+          
+          	title	Redmi Note 9 (merlinx)
+          	vendor	xiaomi
+          	soc	mt6768
+          	soc_vendor	mediatek
+          	machine	MT6768
+          	boot	lk-chain
+          	gpu	mali
+          	defconfig	merlinx_defconfig
+          	firmware	pull-firmware.sh
+          	maintainer	moonster07
+          	cmdline	mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_usblink=3 mp_cpufreq=3 mp_therm=0 mp_gauge=1 mp_gpu=2
+          	adt	--camera
+          	loader	-DXNU_SHIM=1
+          	payload_max	0x3fe0000
+          	root_size	16g
+          	light_ui	1
+          	bluetooth	1
+          	resize	0
+          	audio	1
+          	status display missing the MT6768 display driver (legacy video/common) is not ported yet
+          	status touch missing the Novatek NT36672A touch controller on SPI0 is not ported yet
+          	status buttons untested power, volume up (MT6358 PMIC) and volume down (keypad) are in the ADT
+          	status cpu partial the MT6768 OPP tables are in the kernel; not run on the phone
+          	status gpu missing MT6768 probe values are in; not run on the phone
+          	status storage missing eMMC (MSDC0) is not in the kernel; there is no UFS
+          	status wifi missing the MT6768 CONNSYS steps are not written yet
+          	status audio missing the merlinx audio path is not written yet
+          	status camera missing the merlinx camera path is not written yet
+          EOF_MERLINX_CONF
+          cat > device/xiaomi/merlinx/adt.py <<'EOF_MERLINX_ADT'
+          # The Xiaomi Redmi Note 9 (merlinx) device tree values, for build/mapple/tools/mkadt.py (with tools/soc/mt6768.py).
+          # From the phone's live FDT, GPT and /proc/iomem (2026-12-17) and the 16.5 merlinx loader.
+          # Compatible strings of the /arm-io devices match what the MT6781-derived kernel layer looks for
+          # (it is the same MediaTek Pwrap/GPIO/EINT/Keypad/GIC/PMIC family); the values are merlinx's.
+          
+          # 6 GB of RAM, 0x40000000-0x1bfffffff. /proc/iomem: kernel RAM 0xc0000000..0x1bfff5fff, with
+          # 0x197400000..0x1beffffff reserved and small reservations at the top, so XNU gets
+          # 0xc0000000 up to 0x197400000: (base, size).
+          RAM = (0xc0000000, 0x197400000 - 0xc0000000)
+          # LK's framebuffer: mblock-15-framebuffer at 0x7cdb0000 size 0x2250000; 1080x2340, pitch 4352
+          # (LK aligns the width to 32; mtkloader/mtkdbg.h LK_FB_PITCH).
+          FB = dict(base=0x7cdb0000, width=1080, height=2340, stride=4352)
+          FB['size'] = (FB['stride'] * FB['height'] + 0x3fff) & ~0x3fff
+          ECID = 0x4d524c5800000001  # 'MRLX' + 1, synthetic
+          PRODUCT_NAME = 'Redmi Note 9'
+          DISPLAY_GAMUT = 'sRGB'    # the panel is shown as 8-bit BGRA
+          # About: serial-number is a placeholder the shim overwrites at each boot with LK's androidboot.serialno.
+          ABOUT = dict(serial='MAPPLE0000000000', model='M2003J15SG', region='', regulatory='M2003J15SG')
+          
+          
+          def devices(a, ph, phandle, gic_ph, ecid, flags):
+              """/arm-io devices: merlinx's MT6768 blocks, its own keys; no touch node yet (the panel's
+              Novatek NT36672A touch controller on SPI0 has no Open Mapple driver)."""
+              node, cstr, u32, spi, io, wifi_mac = a.node, a.cstr, a.u32, a.spi, a.io, a.wifi_mac
+              IRQ_EDGE_RISING, IRQ_EDGE_FALLING, IRQ_LEVEL_HIGH = a.IRQ_EDGE_RISING, a.IRQ_EDGE_FALLING, a.IRQ_LEVEL_HIGH
+              HID_CSMR_POWER, HID_CSMR_VOLUME_UP, HID_CSMR_VOLUME_DOWN = a.HID_CSMR_POWER, a.HID_CSMR_VOLUME_UP, a.HID_CSMR_VOLUME_DOWN
+              audio, torch, camera = flags['audio'], flags['torch'], flags['camera']
+              eint_ph = next(phandle)
+              return [
+                  # Volume down is bit 1 of KP_MEM1 here (live kp@10010000: kpd-hw-init-map 0x72, IRQ SPI 0x49);
+                  # power and volume up are the PMIC's keys.
+                  node('keypad', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6781-keypad')),
+                      ('reg', io(0x10010000, 0x1000)),
+                      ('interrupt-parent', u32(gic_ph)),
+                      ('interrupts', spi(0x49, IRQ_EDGE_RISING)),
+                      ('keymap', u32(1, HID_CSMR_VOLUME_DOWN)),
+                  ]),
+                  # live DT pinctrl: EINT interrupt SPI 0xba level high; PMIC EINT 144.
+                  node('eint', [
+                      ('AAPL,phandle', u32(eint_ph)),
+                      ('compatible', cstr('mediatek,mt6781-eint')),
+                      ('reg', io(0x1000b000, 0x1000)),
+                      ('interrupt-controller', b''),
+                      ('#interrupt-cells', u32(2)),
+                      ('interrupt-parent', u32(gic_ph)),
+                      ('interrupts', spi(0xba, IRQ_LEVEL_HIGH)),
+                  ]),
+                  # live DT pwrap@1000d000 with mt6358-pmic (an MT6358, the same register family as the
+                  # MT6366 the kernel's PMIC driver is written for): key 0 PWRKEY = power, 1 HOMEKEY = volume up.
+                  node('pwrap', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6781-pwrap')),
+                      ('reg', io(0x1000d000, 0x1000)),
+                  ], [node('pmic', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6366-pmic')),
+                      ('interrupt-parent', u32(eint_ph)),
+                      ('interrupts', u32(144, IRQ_LEVEL_HIGH)),
+                  ], [node('keys', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6366-keys')),
+                      ('keymap', u32(0, HID_CSMR_POWER, 1, HID_CSMR_VOLUME_UP)),
+                  ])])]),
+                  # GPIO 0x10005000 (live DT gpio@10005000). Output pins driven by hand: 160, the LM3697
+                  # backlight enable on I2C0 (16.5 notes); touch pins are not added until there is a driver.
+                  node('gpio', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6781-gpio')),
+                      ('reg', io(0x10005000, 0x1000)),
+                      ('output-pins', u32(160)),
+                  ]),
+                  # --camera: libMobileGestalt's rear-facing-camera and still-camera are /arm-io/isp's camera-rear (any value);
+                  # the camera itself is mapple-captured's.
+                  node('isp', [ph(), ('camera-rear', u32(1))]),
+              ] + ([
+                  # the camera's buses (bsd/dev/mtk_cam.c, by bus number): I2C2 (live i2c2@11009000, SPI 0x6b) for the
+                  # rear sensor and its LDO chip, I2C4 (live i2c4@11011000, SPI 0x6d); clock-div 5, source 124.8 MHz.
+                  node(f'i2c{n}', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6781-i2c')),
+                      ('reg', io(base, 0x1000) + io(0x11017000, 0x1000)),
+                      ('interrupt-parent', u32(gic_ph)),
+                      ('interrupts', spi(irq, IRQ_LEVEL_HIGH)),
+                      ('bus-id', u32(n)),
+                      ('imp-cg-bit', u32(n)),
+                      ('clock-frequency', u32(400000)),
+                      ('source-clock', u32(124800000)),
+                      ('clock-div', u32(5)),
+                      ('ext-time-config', u32(0x1801)),
+                  ]) for n, base, irq in ((2, 0x11009000, 0x6b), (4, 0x11011000, 0x6d))
+              ] if camera else []) + [
+                  # Mali-G52 MC2 (live mali@13040000, interrupts SPI 0x112-0x116; GPUP, MMU, JOB, EVENT, PWR):
+                  # MappleGPU.cpp, which does nothing without the boot-arg mp_gpu=1|2.
+                  # MFGPLL in APMIXED 0x1000c000, MFG_CG mfg_cfg 0x13000000, SPM, topckgen, infracfg.
+                  node('gpu', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6781-mali')),
+                      ('reg', io(0x13040000, 0x4000) + io(0x13000000, 0x1000) + io(0x10006000, 0x1000) +
+                              io(0x10000000, 0x1000) + io(0x1000c000, 0x1000) + io(0x10001000, 0x1000)),
+                      ('interrupt-parent', u32(gic_ph)),
+                      ('interrupts', spi(0x112, IRQ_LEVEL_HIGH) + spi(0x113, IRQ_LEVEL_HIGH) + spi(0x114, IRQ_LEVEL_HIGH)),
+                  ]),
+                  # CONNSYS WiFi (live wifi@18000000): MT6631WLAN.cpp matches it; launchd starts wifid only with a node named "wlan".
+                  node('wlan', [
+                      ph(),
+                      ('device_type', cstr('wlan')),
+                      ('compatible', cstr('mediatek,mt6781-wlan')),
+                      ('local-mac-address', wifi_mac(ecid)),
+                      ('wifi-vendor', cstr('Murata')),
+                  ]),
+              ]
+          EOF_MERLINX_ADT
+          cat > device/xiaomi/merlinx/configs/merlinx_defconfig <<'EOF_MERLINX_DEFCONFIG'
+          # Open Mapple defconfig for the Xiaomi Redmi Note 9 (merlinx, MediaTek MT6768): the common kernel's configuration,
+          # the MT6768's layer (mtk/mt6768/configs/mt6768.config, a copy of mt6781.config so far) and this phone's own.
+          #include common_defconfig
+          #include mt6768.config
+          #include merlinx.config
+          EOF_MERLINX_DEFCONFIG
+          cat > device/xiaomi/merlinx/configs/merlinx.config <<'EOF_MERLINX_CONFIG'
+          # Open Mapple fragment for the Xiaomi Redmi Note 9 (merlinx): what is true of this phone and of no other MT6768.
+          CONFIG_DEVICE="merlinx"
+          # volume down on the keypad, volume up and power on the PMIC (mapple.mt6781_keys.c)
+          CONFIG_BUTTONS=3
+          EOF_MERLINX_CONFIG
+          cat > build/mapple/tools/soc/mt6768.py <<'EOF_MERLINX_SOC'
+          # MediaTek MT6768 (Helio G85), for mkadt.py: its blocks, and the names the MediaTek kernel line matches.
+          # Addresses from the merlinx live FDT (2026-12-17), mt6768.dts (LineageOS, lineage-24.0) and
+          # the 16.5 merlinx loader (mtkloader/mtkdbg.h).
+          NAMES = dict(platform='mapple,platform', io='mapple-io', display='mapple,display', fbcon='mapple-fbcon',
+                       ufs='mapple-ufs', firmware='mapple-shim')
+          # The root's SoC entry and the cores' compatible still say what mapple's tree said; nothing reads them.
+          ROOT_COMPAT = 'mediatek,mt6768'
+          CPU_COMPAT = ('arm,cortex-a55', 'arm,cortex-a75', 'ARM,v8')
+          GICD = (0x0c000000, 0x40000)        # live DT: /interrupt-controller
+          GICR = (0x0c040000, 0x200000)
+          TIMEBASE = 13000000                 # live DT: /timer clock-frequency = 0xc65d40
+          VTIMER_INTID = 27                   # live DT: /timer <GIC_PPI 11>
+          CPU_HZ = (1700000000, 2000000000)   # Cortex-A55 (cpu 0-5), Cortex-A75 (cpu 6-7); 1700/2000 MHz
+          BIG_FROM = 6
+          # merlinx has eMMC (MSDC0 at 0x11230000), not UFS. mkadt wants this entry non-empty; without --ufs
+          # it writes no storage node, so the (wrong-typed) UFS value is never used.
+          UFS = ('mediatek,mt6768-mmc', 0x11230000, 0x1000)
+          EOF_MERLINX_SOC
+          python3 -c "import ast, pathlib; [ast.parse(pathlib.Path(p).read_text()) for p in ('device/xiaomi/merlinx/adt.py', 'build/mapple/tools/soc/mt6768.py')]; print('device files written')"
+
       - name: Patch IORPC.h for Xcode 16 iig
         run: |
           cd open-mapple
