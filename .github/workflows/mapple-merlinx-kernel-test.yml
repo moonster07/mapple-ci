@@ -578,6 +578,28 @@ jobs:
           rep("\tOSSafeReleaseNULL(j->larb);\n", "\tOSSafeReleaseNULL(j->smi);\n")
           p.write_text(s)
           print("MTKJPEGHW.cpp: MT6768 JPEG clock, VEN power, bus protection")
+
+          # SCP (mt6781_scp.c): MT6768 scp_sel is CLK_CFG_0 bits [26:24], update bit 3
+          # (clk-mt6768.c: MUX_GATE_CLR_SET_UPD CLK_TOP_SCP_SEL, shift 24, width 3, update bit 3).
+          # MT6781 used bits [10:8] and update bit 1.
+          p = pathlib.Path("osfmk/arm64/mt6781_scp.c")
+          s = p.read_text()
+          rep("#define CLK_CFG_UPDATE  (TOPCKGEN + 0x004)      /* bit 1: scp_sel's new setting taken */\n",
+              "#define CLK_CFG_UPDATE  (TOPCKGEN + 0x004)      /* bit 3: scp_sel's new setting taken */\n")
+          rep("#define CLK_CFG_0       (TOPCKGEN + 0x040)      /* [10:8] scp_sel (0 = clk26m); bit 15 its power-down, never written */\n",
+              "#define CLK_CFG_0       (TOPCKGEN + 0x040)      /* [26:24] scp_sel (0 = clk26m); bit 15 its power-down, never written */\n")
+          rep("#define SCP_SEL         (7u << 8)\n",
+              "#define SCP_SEL         (7u << 24)\n")
+          rep("{ CLK_CFG_0_CLR, SCP_SEL }, { CLK_CFG_UPDATE, 1u << 1 },\n",
+              "{ CLK_CFG_0_CLR, SCP_SEL }, { CLK_CFG_UPDATE, 1u << 3 },\n")
+          rep("/* CLK_CFG_0: scp_sel's parent in [10:8], its power-down at bit 15 */\n",
+              "/* CLK_CFG_0: scp_sel's parent in [26:24], its power-down at bit 15 */\n")
+          rep("/* scp_sel on clk26m, as Android's kernel sets it before the start (clk-mux.c set_parent: CLR the field, UPDATE bit 1) */\n",
+              "/* scp_sel on clk26m, as Android's kernel sets it before the start (clk-mux.c set_parent: CLR the field, UPDATE bit 3) */\n")
+          rep("!scp_write(CLK_CFG_UPDATE, 1u << 1)",
+              "!scp_write(CLK_CFG_UPDATE, 1u << 3)", 1)
+          p.write_text(s)
+          print("mt6781_scp.c: MT6768 scp_sel bits")
           EOF
           grep -rn 'MAPPLE_MEDIATEK' . | wc -l
 
