@@ -35,7 +35,7 @@ jobs:
       - name: Sync Open Mapple (build, vendor and common kernel) and the merlinx layer
         run: |
           mkdir open-mapple && cd open-mapple
-          repo init -u https://github.com/open-mapple/manifest -b main --depth=1 --no-clone-bundle
+          repo init -u https://github.com/open-mapple/manifest -b ios-16.7-xnu8796 --depth=1 --no-clone-bundle
           repo sync -c --no-tags -j4 build/mapple vendor/mapple kernel/mediatek/common
           # The MT6768 SoC layer is not written from scratch yet: take the MT6781 layer and
           # change it in the next step (MT6768 values where the LineageOS mt6768 sources give them).
