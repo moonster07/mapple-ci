@@ -239,6 +239,40 @@ jobs:
               ])
               p.write_text(s.replace(old, new, 1))
               print("sleh.c: INTERRUPT_MASKED_DEBUG no-ops")
+
+          # m26.patch adds old copies of code that xnu-12377 already has or has
+          # replaced with a new VM lock API:
+          # - packet_kern.c: three FPD setters that xnu-12377 defines itself
+          #   (duplicate functions).
+          # - vm_kern.c: an old kmem guard-object allocator that uses removed
+          #   vm_map_lookup_entry/vm_map_lock/vm_map_unlock. Nothing calls it.
+          # Restore both files to plain xnu-12377.
+          import subprocess
+          subprocess.run([
+              "git", "-C", "kernel/mediatek/common", "checkout", "HEAD", "--",
+              "bsd/skywalk/packet/packet_kern.c", "osfmk/vm/vm_kern.c",
+          ], check=True)
+          print("packet_kern.c, vm_kern.c: restored xnu-12377 versions")
+
+          # exception.c (Mapple crash log): xnu-12377 moved the vm_shared_region
+          # struct and prototypes to vm_shared_region_xnu.h and vm_map_region_recurse_64
+          # to vm_map_internal.h. It also removed vm_map_lock_read/unlock_read and
+          # vm_map_lookup_entry; drop the faulting-map printout, which needs them.
+          p = pathlib.Path("kernel/mediatek/common/osfmk/kern/exception.c")
+          s = p.read_text()
+          old = "#include <vm/vm_shared_region.h>\n#include <arm/thread.h>\n"
+          if old in s:
+              new = ("#include <vm/vm_shared_region_xnu.h>\n"
+                     "#include <vm/vm_map_internal.h>\n"
+                     "#include <arm/thread.h>\n")
+              s = s.replace(old, new, 1)
+              print("exception.c: VM internal headers")
+          start = s.find("\tif (sig == 11 || sig == 10) {\n\t\t/* Which mapping")
+          end = s.find("\tif (sig == 6 || sig == 5) {", start)
+          if start != -1 and end > start:
+              s = s[:start] + s[end:]
+              print("exception.c: dropped faulting-map printout (old VM lock API)")
+          p.write_text(s)
           EOF
       - name: Point the build at macOS 26.5 and KDK 26.5
         run: |
