@@ -125,6 +125,7 @@ jobs:
           EOF
       - name: Write the merlinx device files (ADT and MT6768 SoC table)
         run: |
+          cd open-mapple
           mkdir -p device/xiaomi/merlinx/configs build/mapple/tools/soc
           cat > device/xiaomi/merlinx/device.conf <<'EOF_MERLINX_CONF'
           # The Xiaomi Redmi Note 9 (merlinx). Its SoC layer is kernel/mediatek/mt6768 (MT6781 layer, MT6768 values).
