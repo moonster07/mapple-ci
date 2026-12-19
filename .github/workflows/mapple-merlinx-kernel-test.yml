@@ -219,13 +219,18 @@ jobs:
 
           # xnu-12377 removed INTERRUPT_MASKED_DEBUG_START/END (debug-only long-IRQ
           # tracking); the Mapple sleh_irq() block still calls both. Make them no-ops.
+          # The block is still guarded by MT6781 here (step 10 changes it later).
           p = pathlib.Path("kernel/mediatek/common/osfmk/arm64/sleh.c")
           s = p.read_text()
           if "#define INTERRUPT_MASKED_DEBUG_START(func" not in s:
-              old = "#if defined(MAPPLE_MEDIATEK)\n\t/*\n\t * Open Mapple: TrustZone owns GIC Group 0"
+              old = "#if defined(MT6781)\n\t/*\n\t * Open Mapple: TrustZone owns GIC Group 0"
+              guard = "#if defined(MT6781)"
+              if old not in s:
+                  old = "#if defined(MAPPLE_MEDIATEK)\n\t/*\n\t * Open Mapple: TrustZone owns GIC Group 0"
+                  guard = "#if defined(MAPPLE_MEDIATEK)"
               assert old in s, "Mapple sleh_irq block not found"
               new = "\n".join([
-                  "#if defined(MAPPLE_MEDIATEK)",
+                  guard,
                   "#ifndef INTERRUPT_MASKED_DEBUG_START",
                   "#define INTERRUPT_MASKED_DEBUG_START(func, type) do { } while (0)",
                   "#define INTERRUPT_MASKED_DEBUG_END() do { } while (0)",
