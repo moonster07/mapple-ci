@@ -140,6 +140,50 @@ jobs:
               assert end != -1, "end of mapple_persona_cred_adopt not found"
               p.write_text(s[:start] + s[end + 3:])
               print("kern_exec.c: dropped unused mapple_persona_cred_adopt")
+
+          # xnu-12377 arm_vm_page_granular_prot() takes an 8th guarded argument;
+          # the Mapple physmap helper still passes 7. arm_set_user_tbi() no
+          # longer exists (start.s sets TCR_EL1_BOOT with TBI0 on).
+          p = pathlib.Path("kernel/mediatek/common/osfmk/arm64/arm_vm_init.c")
+          s = p.read_text()
+          old = "arm_vm_page_granular_prot(va + (cur - pa), hb - cur, pa_offset, 1, pte_prot_APX, 1, granule);"
+          new = "arm_vm_page_granular_prot(va + (cur - pa), hb - cur, pa_offset, 1, pte_prot_APX, 1, granule, ARM64_PAGE_UNGUARDED);"
+          if old in s:
+              s = s.replace(old, new, 1)
+              print("arm_vm_init.c: added guarded argument")
+          old = "\tarm_set_user_tbi();\n"
+          if old in s:
+              s = s.replace(old, "", 1)
+              print("arm_vm_init.c: dropped arm_set_user_tbi")
+          p.write_text(s)
+
+          # xnu-12377 dropped MAX_SCHED_CPUS; the processor table uses MAX_CPUS.
+          for soc in ("mt6781", "mt6768"):
+              p = pathlib.Path(f"kernel/mediatek/{soc}/osfmk/arm64/mt6781_cpufreq.c")
+              s = p.read_text()
+              if "MAX_SCHED_CPUS" in s:
+                  p.write_text(s.replace("MAX_SCHED_CPUS", "MAX_CPUS"))
+                  print(f"{soc} mt6781_cpufreq.c: MAX_CPUS")
+
+          # m26.patch added a stray "#if PMAP_CS_PPL_MONITOR" before the existing
+          # "#if CONFIG_SPTM" in three trust cache functions without an #endif.
+          p = pathlib.Path("kernel/mediatek/common/bsd/kern/kern_trustcache.c")
+          s = p.read_text()
+          bad = "#if   PMAP_CS_PPL_MONITOR\n#if CONFIG_SPTM\n"
+          n = s.count(bad)
+          if n:
+              p.write_text(s.replace(bad, "#if CONFIG_SPTM\n"))
+              print(f"kern_trustcache.c: removed {n} stray PMAP_CS_PPL_MONITOR ifs")
+
+          # board_config.h includes MT6781.h for every MAPPLE_MEDIATEK build, so an
+          # MT6768 build also got MT6781.h (and its vtimer INTID 19). Skip it there.
+          p = pathlib.Path("kernel/mediatek/common/pexpert/pexpert/arm64/board_config.h")
+          s = p.read_text()
+          old = "#ifdef MAPPLE_MEDIATEK\n#include <pexpert/arm64/MT6781.h>"
+          new = "#if defined(MAPPLE_MEDIATEK) && !defined(ARM64_BOARD_CONFIG_MT6768)\n#include <pexpert/arm64/MT6781.h>"
+          if old in s:
+              p.write_text(s.replace(old, new, 1))
+              print("board_config.h: MT6781.h only when not MT6768")
           EOF
       - name: Point the build at macOS 26.5 and KDK 26.5
         run: |
