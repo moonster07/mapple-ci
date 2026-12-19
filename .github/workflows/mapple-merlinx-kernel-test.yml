@@ -240,6 +240,19 @@ jobs:
               p.write_text(s.replace(old, new, 1))
               print("sleh.c: INTERRUPT_MASKED_DEBUG no-ops")
 
+          # task.c: m26.patch adds mapple_task_graphics_footprint but loses the
+          # closing brace of the function (the #if DEBUG line follows directly).
+          p = pathlib.Path("kernel/mediatek/common/osfmk/kern/task.c")
+          s = p.read_text()
+          anchor = "mapple_task_graphics_footprint(task_t task, int64_t bytes)"
+          i = s.find(anchor)
+          if i != -1:
+              j = s.find("#if DEBUG || DEVELOPMENT", i)
+              if j != -1 and s[j - 3:j] == "\t}\n":
+                  s = s[:j] + "}\n" + s[j:]
+                  p.write_text(s)
+                  print("task.c: added missing closing brace")
+
           # m26.patch adds old copies of code that xnu-12377 already has or has
           # replaced with a new VM lock API:
           # - packet_kern.c: three FPD setters that xnu-12377 defines itself
