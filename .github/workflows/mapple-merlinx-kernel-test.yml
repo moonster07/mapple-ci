@@ -95,15 +95,31 @@ jobs:
           else:
               assert "config_sched_timeshare_core" in s, "scheduler selectors not found"
 
-          # xnu-12377 removed nspace_snapshot_event(); HFS staged still calls it. No-op stub.
+          # xnu-12377 removed nspace_snapshot_event() and resolve_nspace_item(); HFS staged
+          # still calls both. No-op stubs.
           p = pathlib.Path("kernel/mediatek/common/bsd/sys/fsctl.h")
           s = p.read_text()
+          old = "#define NSPACE_REARM_NO_ARG ((void *)1)\n"
+          assert old in s, "NSPACE_REARM_NO_ARG not found"
+          add = ""
           if "nspace_snapshot_event" not in s:
-              old = "#define NSPACE_REARM_NO_ARG ((void *)1)\n"
-              assert old in s, "NSPACE_REARM_NO_ARG not found"
-              stub = "static inline int nspace_snapshot_event(struct vnode *vp, int64_t ctime, uint64_t op_type, void *arg) { (void)vp; (void)ctime; (void)op_type; (void)arg; return 0; }\n"
-              p.write_text(s.replace(old, old + stub, 1))
-              print("fsctl.h: nspace_snapshot_event stub")
+              add += "static inline int nspace_snapshot_event(struct vnode *vp, int64_t ctime, uint64_t op_type, void *arg) { (void)vp; (void)ctime; (void)op_type; (void)arg; return 0; }\n"
+          if "resolve_nspace_item" not in s:
+              add += "static inline int resolve_nspace_item(struct vnode *vp, uint64_t op) { (void)vp; (void)op; return 0; }\n"
+          if add:
+              p.write_text(s.replace(old, old + add, 1))
+              print("fsctl.h: nspace stubs")
+
+          # xnu-12377 lists amcc_rorgn_ppl_amcc.c, amcc_rorgn_sptm.c and amcc_rorgn_pv_ctrr.c
+          # in files.arm64 but does not ship them (Apple's closed per-SoC library). Open Mapple
+          # already adds such stubs for two amcc files; add the other missing ones the same way.
+          amcc = pathlib.Path("kernel/mediatek/common/osfmk/arm64")
+          stub = "/*\n * Open Mapple: files.arm64 builds this for nos_arm_asm, but the source only ships\n * in Apple's closed per-SoC library. It implements the AMCC read-only region\n * (KTRR/CTRR kernel text lockdown), which needs Apple memory controller\n * hardware; nothing references it on MT6781 (no KERNEL_INTEGRITY_KTRR/CTRR).\n */\n#include <stdint.h>\n\nstatic const uint8_t mapple_no_amcc_rorgn __attribute__((unused)) = 0;\n"
+          for name in ("amcc_rorgn_ppl_amcc.c", "amcc_rorgn_sptm.c", "amcc_rorgn_pv_ctrr.c"):
+              q = amcc / name
+              if not q.exists():
+                  q.write_text(stub)
+                  print("wrote stub:", name)
           EOF
       - name: Point the build at macOS 26.5 and KDK 26.5
         run: |
