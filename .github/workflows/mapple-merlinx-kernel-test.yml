@@ -184,6 +184,56 @@ jobs:
           if old in s:
               p.write_text(s.replace(old, new, 1))
               print("board_config.h: MT6781.h only when not MT6768")
+
+          # m26.patch put a 1294-line copy of old TFP / task_for_pid code from
+          # kern_proc.c into the middle of shared_region_check_np() in vm_unix.c.
+          # xnu-12377 already has all of it in kern_proc.c; drop the copy.
+          p = pathlib.Path("kernel/mediatek/common/bsd/vm/vm_unix.c")
+          s = p.read_text()
+          start = s.find("\n/*\n *\n * tfp_policy = KERN_TFP_POLICY_DENY;")
+          end = s.find("\n\t/* retrieve the current task's shared region */", start)
+          if start != -1 and end > start:
+              p.write_text(s[:start] + s[end:])
+              print("vm_unix.c: dropped duplicated TFP block inside shared_region_check_np")
+
+          # sleh.c includes apple_arm64_cpu.h before apple_arm64_regs.h, and
+          # MT6768 has no apple_arm64_common.h (not an Apple SoC), so the
+          # MPIDR_CORETYPE_* macros are not defined yet. Add the same fallbacks.
+          p = pathlib.Path("kernel/mediatek/common/pexpert/pexpert/arm64/apple_arm64_cpu.h")
+          s = p.read_text()
+          if "#ifndef MPIDR_CORETYPE_SHIFT" not in s:
+              old = "#include <sys/cdefs.h>\n"
+              assert old in s, "sys/cdefs.h include not found in apple_arm64_cpu.h"
+              add = old + "\n".join([
+                  "#ifndef MPIDR_CORETYPE_SHIFT",
+                  "#define MPIDR_CORETYPE_SHIFT  (16)",
+                  "#define MPIDR_CORETYPE_WIDTH  (3)",
+                  "#define MPIDR_CORETYPE_MASK   ((1ULL << MPIDR_CORETYPE_WIDTH) - 1)",
+                  "#define MPIDR_CORETYPE_ACC_E  (0ULL)",
+                  "#define MPIDR_CORETYPE_ACC_P  (1ULL)",
+                  "#define MPIDR_CORETYPE_ACC_M  (4ULL)",
+                  "#endif\n",
+              ])
+              p.write_text(s.replace(old, add, 1))
+              print("apple_arm64_cpu.h: MPIDR_CORETYPE fallbacks")
+
+          # xnu-12377 removed INTERRUPT_MASKED_DEBUG_START/END (debug-only long-IRQ
+          # tracking); the Mapple sleh_irq() block still calls both. Make them no-ops.
+          p = pathlib.Path("kernel/mediatek/common/osfmk/arm64/sleh.c")
+          s = p.read_text()
+          if "#define INTERRUPT_MASKED_DEBUG_START(func" not in s:
+              old = "#if defined(MAPPLE_MEDIATEK)\n\t/*\n\t * Open Mapple: TrustZone owns GIC Group 0"
+              assert old in s, "Mapple sleh_irq block not found"
+              new = "\n".join([
+                  "#if defined(MAPPLE_MEDIATEK)",
+                  "#ifndef INTERRUPT_MASKED_DEBUG_START",
+                  "#define INTERRUPT_MASKED_DEBUG_START(func, type) do { } while (0)",
+                  "#define INTERRUPT_MASKED_DEBUG_END() do { } while (0)",
+                  "#endif",
+                  "\t/*\n\t * Open Mapple: TrustZone owns GIC Group 0",
+              ])
+              p.write_text(s.replace(old, new, 1))
+              print("sleh.c: INTERRUPT_MASKED_DEBUG no-ops")
           EOF
       - name: Point the build at macOS 26.5 and KDK 26.5
         run: |
