@@ -120,6 +120,26 @@ jobs:
               if not q.exists():
                   q.write_text(stub)
                   print("wrote stub:", name)
+
+          # xnu-12377 removed the sysreg_restore TCR variable (start.s now loads
+          # TCR_EL1_BOOT directly). The Mapple reset-stub cache clean still names it.
+          p = pathlib.Path("kernel/mediatek/common/osfmk/arm64/cpu.c")
+          s = p.read_text()
+          old = "\t\tCleanPoC_DcacheRegion_Force((vm_offset_t)&sysreg_restore, sizeof(sysreg_restore));\n"
+          if old in s:
+              p.write_text(s.replace(old, "", 1))
+              print("cpu.c: dropped sysreg_restore clean")
+
+          # xnu-12377 removed proc_update_label(); the Mapple mapple_persona_cred_adopt()
+          # helper is never called and still uses it. Drop the dead helper.
+          p = pathlib.Path("kernel/mediatek/common/bsd/kern/kern_exec.c")
+          s = p.read_text()
+          start = s.find("static void\nmapple_persona_cred_adopt(")
+          if start != -1:
+              end = s.find("\n}\n#endif\n", start)
+              assert end != -1, "end of mapple_persona_cred_adopt not found"
+              p.write_text(s[:start] + s[end + 3:])
+              print("kern_exec.c: dropped unused mapple_persona_cred_adopt")
           EOF
       - name: Point the build at macOS 26.5 and KDK 26.5
         run: |
