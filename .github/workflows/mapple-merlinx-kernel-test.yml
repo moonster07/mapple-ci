@@ -1003,6 +1003,20 @@ jobs:
           sudo installer -pkg '/Volumes/Kernel Debug Kit/KernelDebugKit.pkg' -target /
           hdiutil detach '/Volumes/Kernel Debug Kit'
           ls -la /Library/Developer/KDKs
+          # xnu-12377 MakeInc.def force-loads $(KDKROOT)/System/Library/KernelSupport/lib$(MACHINE).os.$(CONFIG).a.
+          # The Apple KDK has such a library only for Apple machines, not for MT6768/MT6781.
+          # Give the link an empty arm64 archive (only if the KDK has none).
+          echo 'static int mapple_kdksupport_pad;' | xcrun clang -x c -c -target arm64-apple-macos15.5 - -o /tmp/kdksupport_pad.o
+          KS=/Library/Developer/KDKs/KDK_26.5_25F71.kdk/System/Library/KernelSupport
+          sudo mkdir -p "$KS"
+          for m in MT6768 MT6781; do
+            for c in DEVELOPMENT RELEASE DEBUG KASAN; do
+              if [ ! -f "$KS/lib$m.os.$c.a" ]; then
+                sudo ar rcs "$KS/lib$m.os.$c.a" /tmp/kdksupport_pad.o
+              fi
+            done
+          done
+          ls -la "$KS" | grep -E 'MT6768|MT6781'
       - name: Build kernel for merlinx on the 26 base
         run: |
           cd open-mapple
