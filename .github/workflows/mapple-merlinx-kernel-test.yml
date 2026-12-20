@@ -435,6 +435,25 @@ jobs:
           assert total == 3, f"expected 3 duplicate export lines, removed {total}"
           print(f"exports: removed {total} duplicate lines")
           EOF
+      - name: Drop Tightbeam exports from the symbol sets
+        run: |
+          cd open-mapple
+          python3 - <<'EOF'
+          import pathlib
+
+          # The KDK/SDK lists libTightbeam.exports and config/Makefile adds it to the Private
+          # symbolset. The mapple kernel has no bsd/tightbeam, so none of the 142 _tb_ symbols
+          # are in the linked kernel: kextsymboltool fails Private.symbolset with
+          # "exported name not in import list". Stop adding those exports.
+          p = pathlib.Path("kernel/mediatek/common/config/Makefile")
+          s = p.read_text()
+          for line in ["EXPORTS_FILES += $(TIGHTBEAM_EXPORTS)\n",
+                       "Private_OTHER_EXPORTS += $(TIGHTBEAM_EXPORTS)\n"]:
+              assert s.count(line) == 1, f"expected one {line.strip()!r}"
+              s = s.replace(line, "# mapple: no Tightbeam in this kernel; ".rstrip() + ": " + line)
+          p.write_text(s)
+          print("config/Makefile: removed Tightbeam from the symbol sets")
+          EOF
       - name: Point the build at macOS 26.5 and KDK 26.5
         run: |
           cd open-mapple
