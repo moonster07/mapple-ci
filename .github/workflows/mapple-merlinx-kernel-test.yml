@@ -287,6 +287,73 @@ jobs:
               print("exception.c: dropped faulting-map printout (old VM lock API)")
           p.write_text(s)
           EOF
+      - name: Linker stubs for MT6768 (ml_device_is_prod_fused, pid_hibernate, sched_mapple_fast_cpus, tb_transport_startup)
+        run: |
+          cd open-mapple
+          python3 - <<'EOF'
+          import pathlib
+
+          # ml_device_is_prod_fused: arm header declares it but MediaTek has no impl (i386 stubs it to 1).
+          p = pathlib.Path("kernel/mediatek/common/osfmk/arm/machine_routines.h")
+          s = p.read_text()
+          old = "boolean_t ml_device_is_prod_fused(void);"
+          new = "static inline boolean_t\nml_device_is_prod_fused(void)\n{\n\treturn 1;\n}"
+          assert old in s, "ml_device_is_prod_fused decl not found"
+          p.write_text(s.replace(old, new, 1))
+          print("arm: ml_device_is_prod_fused -> static inline (1)")
+
+          # pid_hibernate: syscall registered for ALL, but impl guarded by !XNU_TARGET_OS_OSX.
+          p = pathlib.Path("kernel/mediatek/common/bsd/kern/kern_proc.c")
+          s = p.read_text()
+          old = "#if !XNU_TARGET_OS_OSX\n/*\n * Freeze the specified process (provided in args->pid), or find and freeze a PID."
+          new = ("#if XNU_TARGET_OS_OSX\n"
+                 "int\n"
+                 "pid_hibernate(struct proc *p __unused, struct pid_hibernate_args *args __unused, int *ret)\n"
+                 "{\n"
+                 "\tif (ret != NULL) {\n"
+                 "\t\t*ret = ENOTSUP;\n"
+                 "\t}\n"
+                 "\treturn ENOTSUP;\n"
+                 "}\n"
+                 "#else\n"
+                 "/*\n"
+                 " * Freeze the specified process (provided in args->pid), or find and freeze a PID.")
+          assert old in s, "pid_hibernate anchor not found"
+          p.write_text(s.replace(old, new, 1))
+          print("kern_proc.c: pid_hibernate OSX stub")
+
+          # sched_mapple_fast_cpus: defined only under CONFIG_SCHED_SMT, but mt6781_cpufreq references it unconditionally.
+          p = pathlib.Path("kernel/mediatek/common/osfmk/kern/sched_prim.c")
+          s = p.read_text()
+          old = "#if CONFIG_SCHED_SMT\n/*\n *\tchoose_processor_smt:"
+          new = ("#if !CONFIG_SCHED_SMT\n"
+                 "uint64_t sched_mapple_fast_cpus = 0;\n"
+                 "#endif\n\n"
+                 "#if CONFIG_SCHED_SMT\n"
+                 "/*\n"
+                 " *\tchoose_processor_smt:")
+          assert old in s, "sched_prim anchor not found"
+          s = s.replace(old, new, 1)
+          p.write_text(s)
+          print("sched_prim.c: sched_mapple_fast_cpus available when SMT off")
+
+          # tb_transport_startup: Apple's libTightbeam.a is Mac Catalyst (wrong arch); stub it.
+          p = pathlib.Path("kernel/mediatek/common/osfmk/kern/exclaves.c")
+          s = p.read_text()
+          old = ("#if __has_include(<Tightbeam/tightbeam.h>)\n\n"
+                 "#include <Tightbeam/tightbeam.h>\n\n"
+                 "/*\n"
+                 " * Tightbeam needs to initialize for kernel transports (xnu and AFK).\n")
+          new = ("#if __has_include(<Tightbeam/tightbeam.h>)\n\n"
+                 "#include <Tightbeam/tightbeam.h>\n\n"
+                 "/* Open Mapple: stub Tightbeam transport startup (Apple lib is wrong arch). */\n"
+                 "__attribute__((weak)) void tb_transport_startup(void) { }\n\n"
+                 "/*\n"
+                 " * Tightbeam needs to initialize for kernel transports (xnu and AFK).\n")
+          assert old in s, "exclaves anchor not found"
+          p.write_text(s.replace(old, new, 1))
+          print("exclaves.c: tb_transport_startup weak stub")
+          EOF
       - name: Point the build at macOS 26.5 and KDK 26.5
         run: |
           cd open-mapple
