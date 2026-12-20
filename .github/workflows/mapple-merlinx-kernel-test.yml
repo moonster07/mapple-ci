@@ -407,6 +407,34 @@ jobs:
           p.write_text("".join(kept))
           print(f"Private.arm64.exports: removed {removed} Apple-only exports")
           EOF
+      - name: Deduplicate the export lists
+        run: |
+          cd open-mapple
+          python3 - <<'EOF'
+          import pathlib
+
+          # m26.patch added duplicate lines to config/Private.exports (kern_packet_set_fpd_command,
+          # kern_packet_set_fpd_context_id, kern_packet_set_fpd_sequence_number).
+          # kextsymboltool rejects the duplicate export (check_all_exports fails). Drop repeats.
+          total = 0
+          for p in sorted(pathlib.Path("kernel/mediatek/common/config").glob("*.exports")):
+              lines = p.read_text().splitlines(keepends=True)
+              seen = set()
+              kept = []
+              for l in lines:
+                  key = l.strip()
+                  if key and not key.startswith("#"):
+                      if key in seen:
+                          total += 1
+                          continue
+                      seen.add(key)
+                  kept.append(l)
+              if len(kept) != len(lines):
+                  p.write_text("".join(kept))
+                  print(f"{p.name}: removed {len(lines) - len(kept)} duplicates")
+          assert total == 3, f"expected 3 duplicate export lines, removed {total}"
+          print(f"exports: removed {total} duplicate lines")
+          EOF
       - name: Point the build at macOS 26.5 and KDK 26.5
         run: |
           cd open-mapple
