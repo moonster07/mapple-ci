@@ -4,8 +4,9 @@
 # Actions -> mapple-merlinx-ios26-kernel-test -> Run workflow.
 # This builds the kernel for MERLINX directly: the Open Mapple changes merged into the 26 base
 # (m26.patch), the MT6768 machine config, the MT6781 layer adapted to MT6768 (values from the
-# LineageOS mt6768 sources) and the merlinx device files (ADT, SoC table). Kernel only:
-# nothing has run on a merlinx phone yet.
+# LineageOS mt6768 sources) and the merlinx device files (ADT, SoC table). Then it builds the boot
+# package for merlinx: the shim, mtkloader, the ADT, the payload and boot.img (from your phone's own
+# stock boot image at stock/boot.img in this repository). Nothing has run on a merlinx phone yet.
 name: mapple-merlinx-ios26-kernel-test
 
 on:
@@ -1190,6 +1191,122 @@ jobs:
           . build/envsetup.sh
           lunch mapple_merlinx-userdebug
           mka kernel XCODE15_DEVELOPER_DIR="$(xcode-select -p)"
+
+      - name: Sync the Open Mapple loader and give it merlinx's values
+        run: |
+          cd open-mapple
+          git clone --depth 1 --branch main https://github.com/open-mapple/mapple_loader mapple/loader
+          cat > mapple/loader/shim/build-merlinx.sh <<'EOF_SHIM'
+          #!/bin/bash
+          # The shim for the Xiaomi Redmi Note 9 (merlinx), as a raw arm64 Image for mtkloader (XNU_SHIM=1) to start:
+          # out/merlinx/Image. Same sources as the realme 8i's shim, with this phone's values (-DMERLINX).
+          # CHECK_ABS=path/to/check-abs.py is required: it checks that nothing needs an absolute address.
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          [ -f "${CHECK_ABS:-}" ] || { echo "build-merlinx.sh: CHECK_ABS=<path to check-abs.py> is required" >&2; exit 1; }
+          CFLAGS="--target=aarch64-none-elf -O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra -DMT6781_SHIM -DMERLINX $*"
+          LLD=${LLD:-ld.lld}
+          mkdir -p out/merlinx
+          OBJS=()
+          for f in start.S mt6781.c console.c fdt.c holes.c identity.c loader.c bootrec.c; do
+          	o=out/merlinx/${f%.*}.o
+          	clang $CFLAGS -c $f -o $o
+          	OBJS+=($o)
+          done
+          python3 "$CHECK_ABS" out/merlinx/mt6781.o out/merlinx/console.o out/merlinx/fdt.o out/merlinx/holes.o out/merlinx/identity.o out/merlinx/loader.o out/merlinx/bootrec.o
+          $LLD -T shim.ld --build-id=none -N "${OBJS[@]}" -o out/merlinx/shim.elf
+          $LLD -T shim.ld --build-id=none -N "${OBJS[@]}" --oformat=binary -o out/merlinx/Image
+          size=$(python3 -c "import struct; d=open('out/merlinx/Image','rb').read(64); print(struct.unpack_from('<Q', d, 16)[0])")
+          python3 -c "f=open('out/merlinx/Image','r+b'); f.truncate($size)"
+          ls -l out/merlinx/Image
+          EOF_SHIM
+          chmod +x mapple/loader/shim/build-merlinx.sh
+          python3 - <<'EOF'
+          import pathlib
+
+          # The shim's screen: LK's framebuffer on merlinx (the same buffer LK draws its logo and charging screen in).
+          p = pathlib.Path("mapple/loader/shim/console.h")
+          s = p.read_text()
+          if "defined(MERLINX)" not in s:
+              old = "#elif defined(MT6781_SHIM)\n"
+              assert old in s, "MT6781_SHIM branch of console.h not found"
+              new = ("#elif defined(MERLINX)\n"
+                     "#define FB_BASE\t\t0x7cdb0000UL\t/* LK atag,videolfb fb_base (merlinx, from its live FDT) */\n"
+                     "#define FB_W\t\t1080\n"
+                     "#define FB_H\t\t2340\n"
+                     "#define FB_STRIDE\t(1088 * 4)\t/* a8r8g8b8, LK aligns the pitch to 1088 px */\n"
+                     + old)
+              p.write_text(s.replace(old, new, 1))
+              print("shim/console.h: MERLINX framebuffer")
+
+          # The boot-args record lives in a UFS partition on the realme 8i. merlinx has no UFS: never look for it.
+          p = pathlib.Path("mapple/loader/shim/bootrec.c")
+          s = p.read_text()
+          old = "#ifdef SPACED\n"
+          assert old in s, "SPACED branch of bootrec.c not found"
+          if "defined(MERLINX)" not in s:
+              p.write_text(s.replace(old, "#if defined(SPACED) || defined(MERLINX)\n", 1))
+              print("shim/bootrec.c: no UFS record on merlinx")
+
+          # mtkloader's hardware values: merlinx's framebuffer, OVL0 and display mutex (from its live FDT and
+          # the 16.5 merlinx loader), not the realme 8i's.
+          p = pathlib.Path("mapple/loader/mtk/loader/mtkdbg.h")
+          s = p.read_text()
+          for old, new in [
+              ("/* realme 8i: LK triple-buffers in its mblock, 0xa18000 apart, on layer 1 (mtkloader SOC_PROBE) */",
+               "/* merlinx: LK's framebuffer is mblock-15-framebuffer, on layer 0 (from its live FDT) */"),
+              ("#define LK_FB_BASE           0x771b0000ULL", "#define LK_FB_BASE           0x7cdb0000ULL"),
+              ("#define LK_FB_SIZE           0x1e50000ULL", "#define LK_FB_SIZE           0x017e8000ULL"),
+              ("#define LK_FB_PITCH          4320u      /* 1080 pixels, no padding */",
+               "#define LK_FB_PITCH          4352u      /* 1088 pixels: LK aligns the width to 32 */"),
+              ("#define PANEL_H              2412u", "#define PANEL_H              2340u"),
+              ("#define OVL_FB_LAYER         1", "#define OVL_FB_LAYER         0"),
+              ("#define DISP_MUTEX_EN        0x14001020ULL", "#define DISP_MUTEX_EN        0x14016020ULL"),
+              ("#define DISP_MUTEX_RUN       0x14001024ULL", "#define DISP_MUTEX_RUN       0x14016024ULL"),
+              ("#define OVL0_BASE            0x14005000ULL", "#define OVL0_BASE            0x1400b000ULL"),
+          ]:
+              assert old in s, old
+              s = s.replace(old, new, 1)
+          p.write_text(s)
+          print("mtkloader/mtkdbg.h: merlinx framebuffer, OVL0, display mutex")
+          EOF
+      - name: Install zig (mapple-install is built with it)
+        run: |
+          brew install zig
+          zig version
+      - name: Build the merlinx boot package (shim, loader, ADT, payload, boot image)
+        run: |
+          cd open-mapple
+          if [ ! -f "$GITHUB_WORKSPACE/stock/boot.img" ]; then
+            echo "::error::put your phone's stock boot image at stock/boot.img in this repository (the bootimage step chains the loader in front of it)"
+            exit 1
+          fi
+          . build/envsetup.sh
+          lunch mapple_merlinx-userdebug
+          # the loader's font (step_headers makes it from the IPSW; this makes the same file without the download)
+          mkdir -p out/target/product/merlinx/obj/headers
+          python3 build/mapple/tools/mkfont8x16.py build/mapple/fonts/terminus/ter-u16b.bdf > out/target/product/merlinx/obj/headers/font8x16.h
+          mka shim loader adt payload installer bootimage \
+            ANDROID_BOOT="$GITHUB_WORKSPACE/stock/boot.img" \
+            XCODE15_DEVELOPER_DIR="$(xcode-select -p)"
+          ls -la out/target/product/merlinx/shim.Image out/target/product/merlinx/mtkloader.bin \
+            out/target/product/merlinx/merlinx.adt out/target/product/merlinx/xnu.bin \
+            out/target/product/merlinx/xnup.bin out/target/product/merlinx/boot.img
+      - name: Upload the boot package
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: merlinx-ios26-boot-package
+          path: |
+            open-mapple/out/target/product/merlinx/boot.img
+            open-mapple/out/target/product/merlinx/xnup.bin
+            open-mapple/out/target/product/merlinx/xnu.bin
+            open-mapple/out/target/product/merlinx/mtkloader.bin
+            open-mapple/out/target/product/merlinx/shim.Image
+            open-mapple/out/target/product/merlinx/merlinx.adt
+            open-mapple/out/target/product/merlinx/mapple-install
+            open-mapple/out/target/product/merlinx/cmdline
+          if-no-files-found: warn
 
       - name: Upload build log and kernel
         if: always()
