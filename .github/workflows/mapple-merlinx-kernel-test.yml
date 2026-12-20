@@ -1270,10 +1270,11 @@ jobs:
           p.write_text(s)
           print("mtkloader/mtkdbg.h: merlinx framebuffer, OVL0, display mutex")
           EOF
-      - name: Install zig (mapple-install is built with it)
+      - name: Install zig and lld (mapple-install is zig; the shim and mtkloader are linked with ld.lld)
         run: |
-          brew install zig
+          brew install zig lld
           zig version
+          ld.lld --version | head -1
       - name: Build the merlinx boot package (shim, loader, ADT, payload, boot image)
         run: |
           cd open-mapple
@@ -1286,9 +1287,17 @@ jobs:
           # the loader's font (step_headers makes it from the IPSW; this makes the same file without the download)
           mkdir -p out/target/product/merlinx/obj/headers
           python3 build/mapple/tools/mkfont8x16.py build/mapple/fonts/terminus/ter-u16b.bdf > out/target/product/merlinx/obj/headers/font8x16.h
+          # the shim's build script and mtkloader link with ld.lld; zig ships one too, if brew's is not on the PATH
+          export LLD="$(command -v ld.lld || true)"
+          [ -n "$LLD" ] || export LLD="$(command -v zig) ld.lld"
+          echo "linker: $LLD"
           mka shim loader adt payload installer bootimage \
             ANDROID_BOOT="$GITHUB_WORKSPACE/stock/boot.img" \
-            XCODE15_DEVELOPER_DIR="$(xcode-select -p)"
+            XCODE15_DEVELOPER_DIR="$(xcode-select -p)" || {
+              echo "::error::the boot package build stopped at the last \"== <step>\" line above"
+              ls -la out/target/product/merlinx || true
+              exit 1
+            }
           ls -la out/target/product/merlinx/shim.Image out/target/product/merlinx/mtkloader.bin \
             out/target/product/merlinx/merlinx.adt out/target/product/merlinx/xnu.bin \
             out/target/product/merlinx/xnup.bin out/target/product/merlinx/boot.img
