@@ -1269,6 +1269,16 @@ jobs:
               s = s.replace(old, new, 1)
           p.write_text(s)
           print("mtkloader/mtkdbg.h: merlinx framebuffer, OVL0, display mutex")
+
+          # mtkloader.c includes ../../shim/cmdarg.h, bootargs.h and bootrec.h, but mka.sh's step_loader
+          # copies only bootrec.h into obj/loader/shim/: the loader then stops on "cmdarg.h file not found".
+          # Copy every shim header there.
+          p = pathlib.Path("build/mapple/core/mka.sh")
+          s = p.read_text()
+          old = '\tcp "$TOP/mapple/loader/shim/bootrec.h" "$L/shim/"\t# the boot menu reads the boot-args record too'
+          assert old in s, "step_loader's bootrec.h copy not found"
+          p.write_text(s.replace(old, '\tcp "$TOP/mapple/loader/shim/"*.h "$L/shim/"\t# mtkloader reads cmdarg.h, bootargs.h, bootrec.h', 1))
+          print("mka.sh: step_loader copies every shim header")
           EOF
       - name: Install zig and lld (mapple-install is zig; the shim and mtkloader are linked with ld.lld)
         run: |
