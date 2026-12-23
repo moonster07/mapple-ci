@@ -1198,6 +1198,9 @@ jobs:
           git clone --depth 1 --branch main https://github.com/open-mapple/mapple_loader mapple/loader
           sed -i '' 's/regs\[29\]/regs[31]/' mapple/loader/shim/mt6781.c
           sed -i '' 's/stage = "watchdog";/con_show(); stage = "watchdog";/' mapple/loader/shim/mt6781.c
+          sed -i '' 's/con_clear(BLUE);/con_show();/' mapple/loader/shim/mt6781.c
+          sed -i '' 's/vbar_el1/vbar_el2/g' mapple/loader/shim/start.S
+          sed -i '' 's/esr_el1/esr_el2/; s/elr_el1/elr_el2/; s/far_el1/far_el2/' mapple/loader/shim/mt6781.c
           cat > mapple/loader/shim/build-merlinx.sh <<'EOF_SHIM'
           #!/bin/bash
           # The shim for the Xiaomi Redmi Note 9 (merlinx), as a raw arm64 Image for mtkloader (XNU_SHIM=1) to start:
