@@ -45,7 +45,7 @@ jobs:
           # The MT6768 SoC layer is not written from scratch yet: take the MT6781 layer and
           # change it in the "Adapt the MT6768 SoC layer" step (MT6768 values where the
           # LineageOS mt6768 sources give them).
-          git clone --depth 1 https://github.com/open-mapple/xnu_kernel_mediatek_mt6781 kernel/mediatek/mt6768
+          git clone --depth 1 --branch ios-16.7-xnu8796 https://github.com/open-mapple/xnu_kernel_mediatek_mt6781 kernel/mediatek/mt6768
           git clone --depth 1 --branch xnu-12377.121.6 https://github.com/apple-oss-distributions/xnu kernel/mediatek/common
           git -C kernel/mediatek/common apply --stat "$GITHUB_WORKSPACE/m26.patch" | tail -3
           git -C kernel/mediatek/common apply "$GITHUB_WORKSPACE/m26.patch"
