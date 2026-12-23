@@ -493,7 +493,7 @@ jobs:
           	maintainer	moonster07
           	cmdline	mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_usblink=3 mp_cpufreq=3 mp_therm=0 mp_gauge=1 mp_gpu=2
           	adt	--camera
-          	loader	-DXNU_SHIM=1
+          	loader	-DXNU_SHIM=1 -DMENU_DEFAULT_XNU=1
           	payload_max	0x3fe0000
           	root_size	16g
           	light_ui	1
