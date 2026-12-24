@@ -869,6 +869,44 @@ jobs:
           if left:
               raise SystemExit("MT6781 guards left:\n" + "\n".join(left))
           EOF
+      - name: Enable the merlinx early screen console (early boot marks and panics)
+        run: |
+          cd open-mapple/kernel/mediatek/common
+          python3 - <<'EOF'
+          import pathlib
+
+          # The viva early console: build it for this board too.
+          for rel in ["osfmk/arm64/early_console.c", "osfmk/arm64/early_console.h",
+                      "osfmk/arm64/arm_vm_init.c", "osfmk/arm64/start.s", "osfmk/kern/debug.c"]:
+              p = pathlib.Path(rel)
+              s = p.read_text()
+              n = s.replace(" && defined(VIVA_EARLY_CONSOLE)", "")
+              assert n != s, rel
+              p.write_text(n)
+
+          # merlinx's LK framebuffer: 0x7cdb0000, 1080x2340, pitch 4352; its 32 MB block starts at 0x7c000000.
+          p = pathlib.Path("osfmk/arm64/early_console.h")
+          s = p.read_text()
+          assert "0x7bc10000ULL" in s and "0x7a000000ULL" in s and "948u" in s
+          s = s.replace("0x7bc10000ULL", "0x7cdb0000ULL").replace("0x7a000000ULL", "0x7c000000ULL").replace("948u", "2340u")
+          p.write_text(s)
+
+          p = pathlib.Path("osfmk/arm64/start.s")
+          s = p.read_text()
+          assert "MOV64\tx0, (0x7bc10000 + 2368 * 4352)" in s
+          assert "MOV64\tx10, 0x7a000000" in s
+          s = s.replace("MOV64\tx0, (0x7bc10000 + 2368 * 4352)", "MOV64\tx0, (0x7cdb0000 + 2308 * 4352)")
+          s = s.replace("MOV64\tx10, 0x7a000000", "MOV64\tx10, 0x7c000000")
+          p.write_text(s)
+
+          # m26.patch added a second arm_slide_rebase_and_sign_image(): keep one.
+          p = pathlib.Path("osfmk/arm/arm_init.c")
+          s = p.read_text()
+          dup = "\tarm_slide_rebase_and_sign_image();\n\tarm_slide_rebase_and_sign_image();\n"
+          assert dup in s
+          p.write_text(s.replace(dup, "\tarm_slide_rebase_and_sign_image();\n", 1))
+          print("merlinx early screen console enabled")
+          EOF
       - name: Adapt the MT6768 SoC layer (copied from MT6781)
         run: |
           cd open-mapple/kernel/mediatek/mt6768
