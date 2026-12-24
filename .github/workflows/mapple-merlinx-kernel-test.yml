@@ -1329,6 +1329,20 @@ jobs:
           brew install zig lld
           zig version
           ld.lld --version | head -1
+      - name: Give iOS 26 the 256-byte boot seed it asks for
+        run: |
+          cd open-mapple
+          python3 - <<'EOF'
+          import pathlib
+
+          # xnu-12377 arm64 asks PE_get_random_seed for 4 * SHA512_DIGEST_LENGTH = 256 bytes.
+          p = pathlib.Path("build/mapple/tools/mkadt.py")
+          s = p.read_text()
+          old = "seed = seed if seed is not None else bytes(64)"
+          assert old in s
+          p.write_text(s.replace(old, "seed = seed if seed is not None else bytes(256)", 1))
+          print("mkadt.py: random-seed is 256 bytes")
+          EOF
       - name: Build the merlinx boot package (shim, loader, ADT, payload, boot image)
         run: |
           cd open-mapple
