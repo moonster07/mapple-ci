@@ -1,13 +1,9 @@
-# Kernel build test of the iOS 26 line (Apple xnu-12377.121.6) with the Open Mapple changes
-# for the Xiaomi Redmi Note 9 (merlinx, MT6768) on a GitHub macOS runner. Put this file at
-# .github/workflows/mapple-merlinx-ios26-kernel-test.yml in the PUBLIC mapple-ci repo, then
-# Actions -> mapple-merlinx-ios26-kernel-test -> Run workflow.
-# This builds the kernel for MERLINX directly: the Open Mapple changes merged into the 26 base
-# (m26.patch), the MT6768 machine config, the MT6781 layer adapted to MT6768 (values from the
-# LineageOS mt6768 sources) and the merlinx device files (ADT, SoC table). Then it builds the boot
-# package for merlinx: the shim, mtkloader, the ADT, the payload and boot.img (from your phone's own
-# stock boot image at stock/boot.img in this repository). Nothing has run on a merlinx phone yet.
-name: mapple-merlinx-ios26-kernel-test
+# Kernel build test of the iPadOS 18.7.10 line (xnu-11215) for the Xiaomi Redmi Note 9 (merlinx, MT6768).
+# Base: Open Mapple's ipados-18.7-xnu11215 branch (Crystal, the realme 8i's line).
+# This builds the kernel + boot package for MERLINX: MT6768 machine config, the merlinx ADT (mkadt --merlinx),
+# MT6768 = the MT6781 layer at first (mt_cpufreq, mp_therm, mp_gpu off for these tests).
+# Nothing has run on a merlinx phone with this line yet.
+name: mapple-merlinx-ios18-kernel-test
 
 on:
   workflow_dispatch:
@@ -15,20 +11,24 @@ on:
 
 jobs:
   kernel:
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 240
+    env:
+      XCODE15_DEVELOPER_DIR: /Applications/Xcode_15.4.app/Contents/Developer
+      XCODE16_DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
+      KDKROOT: /Library/Developer/KDKs/KDK_15.3_24D60.kdk
     steps:
-      - name: Get m26.patch from this repository
+      - name: Get this repository (stock/boot.img, el1.py)
         uses: actions/checkout@v4
-      - name: Show runner tools and disk
+      - name: Show runner tools and Xcodes
         run: |
           uname -a
           sw_vers
-          xcode-select -p
-          xcodebuild -version
           df -h /
           sysctl -n hw.ncpu hw.memsize
-          ls -la m26.patch
+          ls /Applications | grep -i xcode || true
+          ls -d "$XCODE15_DEVELOPER_DIR" "$XCODE16_DEVELOPER_DIR"
+          xcodebuild -version
       - name: Install repo tool
         run: |
           mkdir -p "$HOME/bin"
@@ -37,639 +37,61 @@ jobs:
           echo "$HOME/bin" >> "$GITHUB_PATH"
           git config --global user.email "ci@example.com"
           git config --global user.name "ci"
-      - name: Sync Open Mapple build system and put Apple xnu-12377 in place
+      - name: Sync Open Mapple's iPadOS 18.7 line and copy the MT6781 layer as MT6768
         run: |
           mkdir open-mapple && cd open-mapple
-          repo init -u https://github.com/open-mapple/manifest -b ios-16.7-xnu8796 --depth=1 --no-clone-bundle
-          repo sync -c --no-tags -j4 build/mapple vendor/mapple kernel/mediatek/mt6781
-          # The MT6768 SoC layer is not written from scratch yet: take the MT6781 layer and
-          # change it in the "Adapt the MT6768 SoC layer" step (MT6768 values where the
-          # LineageOS mt6768 sources give them).
-          git clone --depth 1 --branch ios-16.7-xnu8796 https://github.com/open-mapple/xnu_kernel_mediatek_mt6781 kernel/mediatek/mt6768
-          git clone --depth 1 --branch xnu-12377.121.6 https://github.com/apple-oss-distributions/xnu kernel/mediatek/common
-          git -C kernel/mediatek/common apply --stat "$GITHUB_WORKSPACE/m26.patch" | tail -3
-          git -C kernel/mediatek/common apply "$GITHUB_WORKSPACE/m26.patch"
-          echo "kernel tree:"
-          git -C kernel/mediatek/common log --oneline -1
-          ls kernel/mediatek/common/iokit/Kernel/arm/ | head -5
-          ls kernel/mediatek/mt6781
-      - name: Patch IORPC.h for Xcode 16 iig
+          repo init -u https://github.com/open-mapple/manifest -b ipados-18.7-xnu11215 --depth=1 --no-clone-bundle
+          repo sync -c --no-tags -j4 build/mapple vendor/mapple kernel/mediatek/mt6781 kernel/mediatek/common kernel/mapple
+          # MT6768 is not in Open Mapple yet: take the MT6781 layer and give it MT6768's values in the next steps.
+          git clone --depth 1 --branch ipados-18.7-xnu11215 https://github.com/open-mapple/xnu_kernel_mediatek_mt6781 kernel/mediatek/mt6768
+          ls kernel/mediatek/mt6768
+          git -C kernel/mapple log --oneline -1
+      - name: Write the merlinx device files (device.conf, defconfig)
         run: |
           cd open-mapple
-          python3 - <<'EOF'
-          import pathlib
-          old = "\tuint32_t           replySize;\n};"
-          new = "\tuint32_t           replySize;\n#ifdef KERNEL\n\tIORPCMessage     * kernelContent;\n#endif /* KERNEL */\n};"
-          for rel in ["iokit/DriverKit/IORPC.h", "iokit/IOKit/IORPC.h"]:
-              p = pathlib.Path("kernel/mediatek/common") / rel
-              s = p.read_text()
-              if "kernelContent" in s:
-                  print("already patched:", p)
-                  continue
-              assert old in s, p
-              p.write_text(s.replace(old, new, 1))
-              print("patched:", p)
-          EOF
-      - name: 26 compatibility fixes in the common kernel
-        run: |
-          cd open-mapple
-          python3 - <<'EOF'
-          import pathlib
-
-          # xnu-12377 moved kmem_alloc_contig() and the KMA_* flags to vm/vm_kern_xnu.h.
-          p = pathlib.Path("kernel/mediatek/common/bsd/dev/mtk_ufs.c")
-          s = p.read_text()
-          if "#include <vm/vm_kern_xnu.h>" not in s:
-              old = "#include <vm/vm_kern.h>\n"
-              assert old in s, "vm_kern.h include not found in mtk_ufs.c"
-              p.write_text(s.replace(old, old + "#include <vm/vm_kern_xnu.h>\n", 1))
-              print("mtk_ufs.c: added vm_kern_xnu.h include")
-
-          # xnu-12377 dropped config_sched_traditional/multiq: CONFIG_SCHED_TIMESHARE_CORE was
-          # never set, so struct run_queue stayed incomplete in sched.h.
-          p = pathlib.Path("kernel/mediatek/common/config/MASTER.arm64.mt6781")
-          s = p.read_text()
-          old = "config_sched_traditional config_sched_multiq"
-          if old in s:
-              p.write_text(s.replace(old, "config_sched_timeshare_core", 1))
-              print("MASTER.arm64.mt6781: config_sched_timeshare_core")
-          else:
-              assert "config_sched_timeshare_core" in s, "scheduler selectors not found"
-
-          # xnu-12377 removed nspace_snapshot_event() and resolve_nspace_item(); HFS staged
-          # still calls both. No-op stubs.
-          p = pathlib.Path("kernel/mediatek/common/bsd/sys/fsctl.h")
-          s = p.read_text()
-          old = "#define NSPACE_REARM_NO_ARG ((void *)1)\n"
-          assert old in s, "NSPACE_REARM_NO_ARG not found"
-          add = ""
-          if "nspace_snapshot_event" not in s:
-              add += "static inline int nspace_snapshot_event(struct vnode *vp, int64_t ctime, uint64_t op_type, void *arg) { (void)vp; (void)ctime; (void)op_type; (void)arg; return 0; }\n"
-          if "resolve_nspace_item" not in s:
-              add += "static inline int resolve_nspace_item(struct vnode *vp, uint64_t op) { (void)vp; (void)op; return 0; }\n"
-          if add:
-              p.write_text(s.replace(old, old + add, 1))
-              print("fsctl.h: nspace stubs")
-
-          # xnu-12377 lists amcc_rorgn_ppl_amcc.c, amcc_rorgn_sptm.c and amcc_rorgn_pv_ctrr.c
-          # in files.arm64 but does not ship them (Apple's closed per-SoC library). Open Mapple
-          # already adds such stubs for two amcc files; add the other missing ones the same way.
-          amcc = pathlib.Path("kernel/mediatek/common/osfmk/arm64")
-          stub = "/*\n * Open Mapple: files.arm64 builds this for nos_arm_asm, but the source only ships\n * in Apple's closed per-SoC library. It implements the AMCC read-only region\n * (KTRR/CTRR kernel text lockdown), which needs Apple memory controller\n * hardware; nothing references it on MT6781 (no KERNEL_INTEGRITY_KTRR/CTRR).\n */\n#include <stdint.h>\n\nstatic const uint8_t mapple_no_amcc_rorgn __attribute__((unused)) = 0;\n"
-          for name in ("amcc_rorgn_ppl_amcc.c", "amcc_rorgn_sptm.c", "amcc_rorgn_pv_ctrr.c"):
-              q = amcc / name
-              if not q.exists():
-                  q.write_text(stub)
-                  print("wrote stub:", name)
-
-          # xnu-12377 removed the sysreg_restore TCR variable (start.s now loads
-          # TCR_EL1_BOOT directly). The Mapple reset-stub cache clean still names it.
-          p = pathlib.Path("kernel/mediatek/common/osfmk/arm64/cpu.c")
-          s = p.read_text()
-          old = "\t\tCleanPoC_DcacheRegion_Force((vm_offset_t)&sysreg_restore, sizeof(sysreg_restore));\n"
-          if old in s:
-              p.write_text(s.replace(old, "", 1))
-              print("cpu.c: dropped sysreg_restore clean")
-
-          # xnu-12377 removed proc_update_label(); the Mapple mapple_persona_cred_adopt()
-          # helper is never called and still uses it. Drop the dead helper.
-          p = pathlib.Path("kernel/mediatek/common/bsd/kern/kern_exec.c")
-          s = p.read_text()
-          start = s.find("static void\nmapple_persona_cred_adopt(")
-          if start != -1:
-              end = s.find("\n}\n#endif\n", start)
-              assert end != -1, "end of mapple_persona_cred_adopt not found"
-              p.write_text(s[:start] + s[end + 3:])
-              print("kern_exec.c: dropped unused mapple_persona_cred_adopt")
-
-          # xnu-12377 arm_vm_page_granular_prot() takes an 8th guarded argument;
-          # the Mapple physmap helper still passes 7. arm_set_user_tbi() no
-          # longer exists (start.s sets TCR_EL1_BOOT with TBI0 on).
-          p = pathlib.Path("kernel/mediatek/common/osfmk/arm64/arm_vm_init.c")
-          s = p.read_text()
-          old = "arm_vm_page_granular_prot(va + (cur - pa), hb - cur, pa_offset, 1, pte_prot_APX, 1, granule);"
-          new = "arm_vm_page_granular_prot(va + (cur - pa), hb - cur, pa_offset, 1, pte_prot_APX, 1, granule, ARM64_PAGE_UNGUARDED);"
-          if old in s:
-              s = s.replace(old, new, 1)
-              print("arm_vm_init.c: added guarded argument")
-          old = "\tarm_set_user_tbi();\n"
-          if old in s:
-              s = s.replace(old, "", 1)
-              print("arm_vm_init.c: dropped arm_set_user_tbi")
-          p.write_text(s)
-
-          # xnu-12377 dropped MAX_SCHED_CPUS; the processor table uses MAX_CPUS.
-          for soc in ("mt6781", "mt6768"):
-              p = pathlib.Path(f"kernel/mediatek/{soc}/osfmk/arm64/mt6781_cpufreq.c")
-              s = p.read_text()
-              if "MAX_SCHED_CPUS" in s:
-                  p.write_text(s.replace("MAX_SCHED_CPUS", "MAX_CPUS"))
-                  print(f"{soc} mt6781_cpufreq.c: MAX_CPUS")
-
-          # m26.patch added a stray "#if PMAP_CS_PPL_MONITOR" before the existing
-          # "#if CONFIG_SPTM" in three trust cache functions without an #endif.
-          p = pathlib.Path("kernel/mediatek/common/bsd/kern/kern_trustcache.c")
-          s = p.read_text()
-          bad = "#if   PMAP_CS_PPL_MONITOR\n#if CONFIG_SPTM\n"
-          n = s.count(bad)
-          if n:
-              p.write_text(s.replace(bad, "#if CONFIG_SPTM\n"))
-              print(f"kern_trustcache.c: removed {n} stray PMAP_CS_PPL_MONITOR ifs")
-
-          # board_config.h includes MT6781.h for every MAPPLE_MEDIATEK build, so an
-          # MT6768 build also got MT6781.h (and its vtimer INTID 19). Skip it there.
-          p = pathlib.Path("kernel/mediatek/common/pexpert/pexpert/arm64/board_config.h")
-          s = p.read_text()
-          old = "#ifdef MAPPLE_MEDIATEK\n#include <pexpert/arm64/MT6781.h>"
-          new = "#if defined(MAPPLE_MEDIATEK) && !defined(ARM64_BOARD_CONFIG_MT6768)\n#include <pexpert/arm64/MT6781.h>"
-          if old in s:
-              p.write_text(s.replace(old, new, 1))
-              print("board_config.h: MT6781.h only when not MT6768")
-
-          # m26.patch put a 1294-line copy of old TFP / task_for_pid code from
-          # kern_proc.c into the middle of shared_region_check_np() in vm_unix.c.
-          # xnu-12377 already has all of it in kern_proc.c; drop the copy.
-          p = pathlib.Path("kernel/mediatek/common/bsd/vm/vm_unix.c")
-          s = p.read_text()
-          start = s.find("\n/*\n *\n * tfp_policy = KERN_TFP_POLICY_DENY;")
-          end = s.find("\n\t/* retrieve the current task's shared region */", start)
-          if start != -1 and end > start:
-              p.write_text(s[:start] + s[end:])
-              print("vm_unix.c: dropped duplicated TFP block inside shared_region_check_np")
-
-          # sleh.c includes apple_arm64_cpu.h before apple_arm64_regs.h, and
-          # MT6768 has no apple_arm64_common.h (not an Apple SoC), so the
-          # MPIDR_CORETYPE_* macros are not defined yet. Add the same fallbacks.
-          p = pathlib.Path("kernel/mediatek/common/pexpert/pexpert/arm64/apple_arm64_cpu.h")
-          s = p.read_text()
-          if "#ifndef MPIDR_CORETYPE_SHIFT" not in s:
-              old = "#include <sys/cdefs.h>\n"
-              assert old in s, "sys/cdefs.h include not found in apple_arm64_cpu.h"
-              add = old + "\n".join([
-                  "#ifndef MPIDR_CORETYPE_SHIFT",
-                  "#define MPIDR_CORETYPE_SHIFT  (16)",
-                  "#define MPIDR_CORETYPE_WIDTH  (3)",
-                  "#define MPIDR_CORETYPE_MASK   ((1ULL << MPIDR_CORETYPE_WIDTH) - 1)",
-                  "#define MPIDR_CORETYPE_ACC_E  (0ULL)",
-                  "#define MPIDR_CORETYPE_ACC_P  (1ULL)",
-                  "#define MPIDR_CORETYPE_ACC_M  (4ULL)",
-                  "#endif\n",
-              ])
-              p.write_text(s.replace(old, add, 1))
-              print("apple_arm64_cpu.h: MPIDR_CORETYPE fallbacks")
-
-          # xnu-12377 removed INTERRUPT_MASKED_DEBUG_START/END (debug-only long-IRQ
-          # tracking); the Mapple sleh_irq() block still calls both. Make them no-ops.
-          # The block is still guarded by MT6781 here (step 10 changes it later).
-          p = pathlib.Path("kernel/mediatek/common/osfmk/arm64/sleh.c")
-          s = p.read_text()
-          if "#define INTERRUPT_MASKED_DEBUG_START(func" not in s:
-              old = "#if defined(MT6781)\n\t/*\n\t * Open Mapple: TrustZone owns GIC Group 0"
-              guard = "#if defined(MT6781)"
-              if old not in s:
-                  old = "#if defined(MAPPLE_MEDIATEK)\n\t/*\n\t * Open Mapple: TrustZone owns GIC Group 0"
-                  guard = "#if defined(MAPPLE_MEDIATEK)"
-              assert old in s, "Mapple sleh_irq block not found"
-              new = "\n".join([
-                  guard,
-                  "#ifndef INTERRUPT_MASKED_DEBUG_START",
-                  "#define INTERRUPT_MASKED_DEBUG_START(func, type) do { } while (0)",
-                  "#define INTERRUPT_MASKED_DEBUG_END() do { } while (0)",
-                  "#endif",
-                  "\t/*\n\t * Open Mapple: TrustZone owns GIC Group 0",
-              ])
-              p.write_text(s.replace(old, new, 1))
-              print("sleh.c: INTERRUPT_MASKED_DEBUG no-ops")
-
-          # task.c: m26.patch adds mapple_task_graphics_footprint but loses the
-          # closing brace of the function (the #if DEBUG line follows directly).
-          p = pathlib.Path("kernel/mediatek/common/osfmk/kern/task.c")
-          s = p.read_text()
-          anchor = "mapple_task_graphics_footprint(task_t task, int64_t bytes)"
-          i = s.find(anchor)
-          if i != -1:
-              j = s.find("#if DEBUG || DEVELOPMENT", i)
-              if j != -1 and s[j - 3:j] == "\t}\n":
-                  s = s[:j] + "}\n" + s[j:]
-                  p.write_text(s)
-                  print("task.c: added missing closing brace")
-
-          # m26.patch adds old copies of code that xnu-12377 already has or has
-          # replaced with a new VM lock API:
-          # - packet_kern.c: three FPD setters that xnu-12377 defines itself
-          #   (duplicate functions).
-          # - vm_kern.c: an old kmem guard-object allocator that uses removed
-          #   vm_map_lookup_entry/vm_map_lock/vm_map_unlock. Nothing calls it.
-          # Restore both files to plain xnu-12377.
-          import subprocess
-          subprocess.run([
-              "git", "-C", "kernel/mediatek/common", "checkout", "HEAD", "--",
-              "bsd/skywalk/packet/packet_kern.c", "osfmk/vm/vm_kern.c",
-          ], check=True)
-          print("packet_kern.c, vm_kern.c: restored xnu-12377 versions")
-
-          # exception.c (Mapple crash log): xnu-12377 moved the vm_shared_region
-          # struct and prototypes to vm_shared_region_xnu.h and vm_map_region_recurse_64
-          # to vm_map_internal.h. It also removed vm_map_lock_read/unlock_read and
-          # vm_map_lookup_entry; drop the faulting-map printout, which needs them.
-          p = pathlib.Path("kernel/mediatek/common/osfmk/kern/exception.c")
-          s = p.read_text()
-          old = "#include <vm/vm_shared_region.h>\n#include <arm/thread.h>\n"
-          if old in s:
-              new = ("#include <vm/vm_shared_region_xnu.h>\n"
-                     "#include <vm/vm_map_internal.h>\n"
-                     "#include <arm/thread.h>\n")
-              s = s.replace(old, new, 1)
-              print("exception.c: VM internal headers")
-          start = s.find("\tif (sig == 11 || sig == 10) {\n\t\t/* Which mapping")
-          end = s.find("\tif (sig == 6 || sig == 5) {", start)
-          if start != -1 and end > start:
-              s = s[:start] + s[end:]
-              print("exception.c: dropped faulting-map printout (old VM lock API)")
-          p.write_text(s)
-          EOF
-      - name: Linker stubs for MT6768 (ml_device_is_prod_fused, pid_hibernate, sched_mapple_fast_cpus, tb_transport_startup)
-        run: |
-          cd open-mapple
-          python3 - <<'EOF'
-          import pathlib
-
-          # ml_device_is_prod_fused: arm header declares it but MediaTek has no impl (i386 stubs it to 1).
-          p = pathlib.Path("kernel/mediatek/common/osfmk/arm/machine_routines.h")
-          s = p.read_text()
-          old = "boolean_t ml_device_is_prod_fused(void);"
-          new = "static inline boolean_t\nml_device_is_prod_fused(void)\n{\n\treturn 1;\n}"
-          assert old in s, "ml_device_is_prod_fused decl not found"
-          p.write_text(s.replace(old, new, 1))
-          print("arm: ml_device_is_prod_fused -> static inline (1)")
-
-          # pid_hibernate: syscall registered for ALL, but impl guarded by !XNU_TARGET_OS_OSX.
-          p = pathlib.Path("kernel/mediatek/common/bsd/kern/kern_proc.c")
-          s = p.read_text()
-          old = "#if !XNU_TARGET_OS_OSX\n/*\n * Freeze the specified process (provided in args->pid), or find and freeze a PID."
-          new = ("#if XNU_TARGET_OS_OSX\n"
-                 "int\n"
-                 "pid_hibernate(struct proc *p __unused, struct pid_hibernate_args *args __unused, int *ret)\n"
-                 "{\n"
-                 "\tif (ret != NULL) {\n"
-                 "\t\t*ret = ENOTSUP;\n"
-                 "\t}\n"
-                 "\treturn ENOTSUP;\n"
-                 "}\n"
-                 "#else\n"
-                 "/*\n"
-                 " * Freeze the specified process (provided in args->pid), or find and freeze a PID.")
-          assert old in s, "pid_hibernate anchor not found"
-          p.write_text(s.replace(old, new, 1))
-          print("kern_proc.c: pid_hibernate OSX stub")
-
-          # sched_mapple_fast_cpus: defined only under CONFIG_SCHED_SMT, but mt6781_cpufreq references it unconditionally.
-          p = pathlib.Path("kernel/mediatek/common/osfmk/kern/sched_prim.c")
-          s = p.read_text()
-          old = "#if CONFIG_SCHED_SMT\n/*\n *\tchoose_processor_smt:"
-          new = ("#if !CONFIG_SCHED_SMT\n"
-                 "uint64_t sched_mapple_fast_cpus = 0;\n"
-                 "#endif\n\n"
-                 "#if CONFIG_SCHED_SMT\n"
-                 "/*\n"
-                 " *\tchoose_processor_smt:")
-          assert old in s, "sched_prim anchor not found"
-          s = s.replace(old, new, 1)
-          p.write_text(s)
-          print("sched_prim.c: sched_mapple_fast_cpus available when SMT off")
-
-          # tb_transport_startup: Apple's libTightbeam.a is Mac Catalyst (wrong arch); stub it.
-          p = pathlib.Path("kernel/mediatek/common/osfmk/kern/exclaves.c")
-          s = p.read_text()
-          old = ("#if __has_include(<Tightbeam/tightbeam.h>)\n\n"
-                 "#include <Tightbeam/tightbeam.h>\n\n"
-                 "/*\n"
-                 " * Tightbeam needs to initialize for kernel transports (xnu and AFK).\n")
-          new = ("#if __has_include(<Tightbeam/tightbeam.h>)\n\n"
-                 "#include <Tightbeam/tightbeam.h>\n\n"
-                 "/* Open Mapple: stub Tightbeam transport startup (Apple lib is wrong arch). */\n"
-                 "__attribute__((weak)) void tb_transport_startup(void) { }\n\n"
-                 "/*\n"
-                 " * Tightbeam needs to initialize for kernel transports (xnu and AFK).\n")
-          assert old in s, "exclaves anchor not found"
-          p.write_text(s.replace(old, new, 1))
-          print("exclaves.c: tb_transport_startup weak stub")
-          EOF
-      - name: Prune Apple-only private exports from Private.arm64.exports
-        run: |
-          cd open-mapple
-          python3 - <<'EOF'
-          import pathlib
-
-          # The kernel links, but the config stage (check_all_exports) fails: Apple's
-          # config/Private.arm64.exports lists SMMU/DART/SPTM/NVMe symbols that exist only in
-          # Apple's per-SoC code, which Open Mapple does not build for MediaTek. Drop them.
-          APPLE_ONLY = {
-              "_pmap_iommu_init", "_pmap_iommu_iovmalloc", "_pmap_iommu_map", "_pmap_iommu_unmap",
-              "_pmap_iommu_iovmfree", "_pmap_iommu_ioctl", "_pmap_iommu_alloc_contiguous_pages",
-              "_pmap_acquire_iommu_scratch_area", "_pmap_alloc_iommu_page", "_pmap_free_iommu_page",
-              "_pmap_create_aligned_buffer", "_pmap_destroy_aligned_buffer", "_pmap_ref_iommu_table",
-              "_pmap_register_iommu_mapping", "_pmap_release_iommu_scratch_area", "_pmap_unregister_iommu_mapping",
-              "_nvme_ppl_get_desc", "_sart_get_desc",
-              "_t8020dart_get_desc", "_t8020dart_vo_tte", "_t6000dart_get_desc", "_t6000dart_vo_tte",
-              "_t8110dart_get_desc", "_t8110dart_max_translation_levels", "_t8110dart_vo_tte", "_t8110dart_vo_tt_index",
-              "_sptm_gen3dart_init", "_sptm_gen3dart_map_table", "_sptm_gen3dart_unmap_table",
-              "_sptm_gen3dart_map", "_sptm_gen3dart_unmap", "_sptm_gen3dart_powerdown", "_sptm_gen3dart_powerup",
-              "_sptm_gen3dart_disable_translation", "_sptm_gen3dart_enable_translation", "_sptm_gen3dart_clear_err",
-              "_sptm_gen3dart_clear_perf_interrupts", "_sptm_gen3dart_clear_all_interrupts",
-              "_sptm_gen3dart_disable_all_interrupts", "_sptm_gen3dart_clear_exception", "_sptm_gen3dart_query_tlb",
-              "_sptm_gen3dart_set_smmu_window", "_sptm_gen3dart_read_smmu_stt_index",
-              "_sptm_gen3dart_clamp_tlimits", "_sptm_gen3dart_test_translation",
-              "__ZN26IOUnifiedAddressTranslator10gMetaClassE",
-              "__ZN26IOUnifiedAddressTranslator10superClassE",
-              "__ZN26IOUnifiedAddressTranslator17getPageTableEntryEy",
-              "__ZN26IOUnifiedAddressTranslator18setClientContextIDEjb",
-              "__ZN26IOUnifiedAddressTranslator21removeClientContextIDEv",
-              "__ZN26IOUnifiedAddressTranslator19isPageFaultExpectedEyj",
-              "__ZN26IOUnifiedAddressTranslator7getModeEv",
-              "__ZN26IOUnifiedAddressTranslator29getFirmwareAddressSpaceHandleEv",
-              "__ZN26IOUnifiedAddressTranslator22registerTaskForServiceEP4taskP9IOService",
-              "__ZN26IOUnifiedAddressTranslator23createMappingInApertureEjP18IOMemoryDescriptorjym",
-              "__ZN26IOUnifiedAddressTranslator23getTotalPageTableMemoryEv",
-              "__ZN26IOUnifiedAddressTranslator3mapEP11IOMemoryMapj",
-              "__ZN26IOUnifiedAddressTranslator5doMapEP18IOMemoryDescriptoryyj",
-              "__ZN26IOUnifiedAddressTranslator5unmapEP11IOMemoryMap",
-              "__ZN26IOUnifiedAddressTranslator7doUnmapEP18IOMemoryDescriptoryy",
-              "__ZN26IOUnifiedAddressTranslator8taskDiedEv",
-              "__ZN26IOUnifiedAddressTranslator12commitUnmapsEv",
-              "__ZN26IOUnifiedAddressTranslator14prepareFWUnmapEyy",
-              "__ZTV26IOUnifiedAddressTranslator",
-          }
-          p = pathlib.Path("kernel/mediatek/common/config/Private.arm64.exports")
-          lines = p.read_text().splitlines(keepends=True)
-          kept = [l for l in lines if l.strip() not in APPLE_ONLY]
-          removed = len(lines) - len(kept)
-          assert removed == len(APPLE_ONLY), f"expected {len(APPLE_ONLY)} export lines, removed {removed}"
-          p.write_text("".join(kept))
-          print(f"Private.arm64.exports: removed {removed} Apple-only exports")
-          EOF
-      - name: Deduplicate the export lists
-        run: |
-          cd open-mapple
-          python3 - <<'EOF'
-          import pathlib
-
-          # m26.patch added duplicate lines to config/Private.exports (kern_packet_set_fpd_command,
-          # kern_packet_set_fpd_context_id, kern_packet_set_fpd_sequence_number).
-          # kextsymboltool rejects the duplicate export (check_all_exports fails). Drop repeats.
-          total = 0
-          for p in sorted(pathlib.Path("kernel/mediatek/common/config").glob("*.exports")):
-              lines = p.read_text().splitlines(keepends=True)
-              seen = set()
-              kept = []
-              for l in lines:
-                  key = l.strip()
-                  if key and not key.startswith("#"):
-                      if key in seen:
-                          total += 1
-                          continue
-                      seen.add(key)
-                  kept.append(l)
-              if len(kept) != len(lines):
-                  p.write_text("".join(kept))
-                  print(f"{p.name}: removed {len(lines) - len(kept)} duplicates")
-          assert total == 3, f"expected 3 duplicate export lines, removed {total}"
-          print(f"exports: removed {total} duplicate lines")
-          EOF
-      - name: Drop Tightbeam exports from the symbol sets
-        run: |
-          cd open-mapple
-          python3 - <<'EOF'
-          import pathlib
-
-          # The KDK/SDK lists libTightbeam.exports and config/Makefile adds it to the Private
-          # symbolset. The mapple kernel has no bsd/tightbeam, so none of the 142 _tb_ symbols
-          # are in the linked kernel: kextsymboltool fails Private.symbolset with
-          # "exported name not in import list". Stop adding those exports.
-          p = pathlib.Path("kernel/mediatek/common/config/Makefile")
-          s = p.read_text()
-          for line in ["EXPORTS_FILES += $(TIGHTBEAM_EXPORTS)\n",
-                       "Private_OTHER_EXPORTS += $(TIGHTBEAM_EXPORTS)\n"]:
-              assert s.count(line) == 1, f"expected one {line.strip()!r}"
-              s = s.replace(line, "# mapple: no Tightbeam in this kernel; ".rstrip() + ": " + line)
-          p.write_text(s)
-          print("config/Makefile: removed Tightbeam from the symbol sets")
-          EOF
-      - name: Point the build at macOS 26.5 and KDK 26.5
-        run: |
-          cd open-mapple
-          python3 - <<'EOF'
-          import pathlib
-          p = pathlib.Path("build/mapple/core/mka.sh")
-          s = p.read_text()
-          old = "MACOS_VERSION=13.5 KERNEL_CONFIG=$kc MACHINE_CONFIG=$MACHINE ARCH_CONFIG=ARM64"
-          new = "MACOS_VERSION=26.5 KERNEL_CONFIG=$kc MACHINE_CONFIG=$MACHINE ARCH_CONFIG=ARM64"
-          assert old in s, "MACOS_VERSION line not found"
-          s = s.replace(old, new, 1)
-          old = "KDKROOT=${KDKROOT:-/Library/Developer/KDKs/KDK_13.5_22G74.kdk}"
-          new = "KDKROOT=${KDKROOT:-/Library/Developer/KDKs/KDK_26.5_25F71.kdk}"
-          assert old in s, "KDKROOT line not found"
-          s = s.replace(old, new, 1)
-          p.write_text(s)
-          print("mka.sh: MACOS_VERSION=26.5, KDK 26.5 (25F71)")
-          EOF
-      - name: Write the merlinx device files (ADT and MT6768 SoC table)
-        run: |
-          cd open-mapple
-          mkdir -p device/xiaomi/merlinx/configs build/mapple/tools/soc
+          mkdir -p device/xiaomi/merlinx/configs
           cat > device/xiaomi/merlinx/device.conf <<'EOF_MERLINX_CONF'
-          # The Xiaomi Redmi Note 9 (merlinx). Its SoC layer is kernel/mediatek/mt6768 (MT6781 layer, MT6768 values).
+          # The Xiaomi Redmi Note 9 (merlinx). Its SoC layer is kernel/mediatek/mt6768 (the MT6781 layer, MT6768 values).
           device merlinx
-          
           	title	Redmi Note 9 (merlinx)
           	vendor	xiaomi
           	soc	mt6768
-          	soc_vendor	mediatek
-          	machine	MT6768
-          	boot	lk-chain
-          	gpu	mali
           	defconfig	merlinx_defconfig
-          	firmware	pull-firmware.sh
           	maintainer	moonster07
-          	cmdline	mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_usblink=3 mp_cpufreq=3 mp_therm=0 mp_gauge=1 mp_gpu=2
-          	adt	--camera
+          	# mp_cpufreq/mp_therm/mp_gpu off for the first tests: the copied MT6781 layer has MT6781 values there.
+          	cmdline	mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3
+          	adt	--merlinx
           	loader	-DXNU_SHIM=1 -DMENU_DEFAULT_XNU=1
           	payload_max	0x3fe0000
           	root_size	16g
           	light_ui	1
-          	bluetooth	1
-          	resize	0
-          	audio	1
-          	status display missing the MT6768 display driver (legacy video/common) is not ported yet
-          	status touch missing the Novatek NT36672A touch controller on SPI0 is not ported yet
-          	status buttons untested power, volume up (MT6358 PMIC) and volume down (keypad) are in the ADT
-          	status cpu partial the MT6768 OPP tables are in the kernel; not run on the phone
-          	status gpu missing MT6768 probe values are in; not run on the phone
-          	status storage missing eMMC (MSDC0) is not in the kernel; there is no UFS
-          	status wifi missing the MT6768 CONNSYS steps are not written yet
-          	status audio missing the merlinx audio path is not written yet
-          	status camera missing the merlinx camera path is not written yet
           EOF_MERLINX_CONF
-          cat > device/xiaomi/merlinx/adt.py <<'EOF_MERLINX_ADT'
-          # The Xiaomi Redmi Note 9 (merlinx) device tree values, for build/mapple/tools/mkadt.py (with tools/soc/mt6768.py).
-          # From the phone's live FDT, GPT and /proc/iomem (2026-12-17) and the 16.5 merlinx loader.
-          # Compatible strings of the /arm-io devices match what the MT6781-derived kernel layer looks for
-          # (it is the same MediaTek Pwrap/GPIO/EINT/Keypad/GIC/PMIC family); the values are merlinx's.
-          
-          # 6 GB of RAM, 0x40000000-0x1bfffffff. /proc/iomem: kernel RAM 0xc0000000..0x1bfff5fff, with
-          # 0x197400000..0x1beffffff reserved and small reservations at the top, so XNU gets
-          # 0xc0000000 up to 0x197400000: (base, size).
-          RAM = (0xc0000000, 0x197400000 - 0xc0000000)
-          # LK's framebuffer: mblock-15-framebuffer at 0x7cdb0000 size 0x2250000; 1080x2340, pitch 4352
-          # (LK aligns the width to 32; mtkloader/mtkdbg.h LK_FB_PITCH).
-          FB = dict(base=0x7cdb0000, width=1080, height=2340, stride=4352)
-          FB['size'] = (FB['stride'] * FB['height'] + 0x3fff) & ~0x3fff
-          ECID = 0x4d524c5800000001  # 'MRLX' + 1, synthetic
-          PRODUCT_NAME = 'Redmi Note 9'
-          DISPLAY_GAMUT = 'sRGB'    # the panel is shown as 8-bit BGRA
-          # About: serial-number is a placeholder the shim overwrites at each boot with LK's androidboot.serialno.
-          ABOUT = dict(serial='MAPPLE0000000000', model='M2003J15SG', region='', regulatory='M2003J15SG')
-          
-          
-          def devices(a, ph, phandle, gic_ph, ecid, flags):
-              """/arm-io devices: merlinx's MT6768 blocks, its own keys; no touch node yet (the panel's
-              Novatek NT36672A touch controller on SPI0 has no Open Mapple driver)."""
-              node, cstr, u32, spi, io, wifi_mac = a.node, a.cstr, a.u32, a.spi, a.io, a.wifi_mac
-              IRQ_EDGE_RISING, IRQ_EDGE_FALLING, IRQ_LEVEL_HIGH = a.IRQ_EDGE_RISING, a.IRQ_EDGE_FALLING, a.IRQ_LEVEL_HIGH
-              HID_CSMR_POWER, HID_CSMR_VOLUME_UP, HID_CSMR_VOLUME_DOWN = a.HID_CSMR_POWER, a.HID_CSMR_VOLUME_UP, a.HID_CSMR_VOLUME_DOWN
-              audio, torch, camera = flags['audio'], flags['torch'], flags['camera']
-              eint_ph = next(phandle)
-              return [
-                  # Volume down is bit 1 of KP_MEM1 here (live kp@10010000: kpd-hw-init-map 0x72, IRQ SPI 0x49);
-                  # power and volume up are the PMIC's keys.
-                  node('keypad', [
-                      ph(),
-                      ('compatible', cstr('mediatek,mt6781-keypad')),
-                      ('reg', io(0x10010000, 0x1000)),
-                      ('interrupt-parent', u32(gic_ph)),
-                      ('interrupts', spi(0x49, IRQ_EDGE_RISING)),
-                      ('keymap', u32(1, HID_CSMR_VOLUME_DOWN)),
-                  ]),
-                  # live DT pinctrl: EINT interrupt SPI 0xba level high; PMIC EINT 144.
-                  node('eint', [
-                      ('AAPL,phandle', u32(eint_ph)),
-                      ('compatible', cstr('mediatek,mt6781-eint')),
-                      ('reg', io(0x1000b000, 0x1000)),
-                      ('interrupt-controller', b''),
-                      ('#interrupt-cells', u32(2)),
-                      ('interrupt-parent', u32(gic_ph)),
-                      ('interrupts', spi(0xba, IRQ_LEVEL_HIGH)),
-                  ]),
-                  # live DT pwrap@1000d000 with mt6358-pmic (an MT6358, the same register family as the
-                  # MT6366 the kernel's PMIC driver is written for): key 0 PWRKEY = power, 1 HOMEKEY = volume up.
-                  node('pwrap', [
-                      ph(),
-                      ('compatible', cstr('mediatek,mt6781-pwrap')),
-                      ('reg', io(0x1000d000, 0x1000)),
-                  ], [node('pmic', [
-                      ph(),
-                      ('compatible', cstr('mediatek,mt6366-pmic')),
-                      ('interrupt-parent', u32(eint_ph)),
-                      ('interrupts', u32(144, IRQ_LEVEL_HIGH)),
-                  ], [node('keys', [
-                      ph(),
-                      ('compatible', cstr('mediatek,mt6366-keys')),
-                      ('keymap', u32(0, HID_CSMR_POWER, 1, HID_CSMR_VOLUME_UP)),
-                  ])])]),
-                  # GPIO 0x10005000 (live DT gpio@10005000). Output pins driven by hand: 160, the LM3697
-                  # backlight enable on I2C0 (16.5 notes); touch pins are not added until there is a driver.
-                  node('gpio', [
-                      ph(),
-                      ('compatible', cstr('mediatek,mt6781-gpio')),
-                      ('reg', io(0x10005000, 0x1000)),
-                      ('output-pins', u32(160)),
-                  ]),
-                  # --camera: libMobileGestalt's rear-facing-camera and still-camera are /arm-io/isp's camera-rear (any value);
-                  # the camera itself is mapple-captured's.
-                  node('isp', [ph(), ('camera-rear', u32(1))]),
-              ] + ([
-                  # the camera's buses (bsd/dev/mtk_cam.c, by bus number): I2C2 (live i2c2@11009000, SPI 0x6b) for the
-                  # rear sensor and its LDO chip, I2C4 (live i2c4@11011000, SPI 0x6d); clock-div 5, source 124.8 MHz.
-                  node(f'i2c{n}', [
-                      ph(),
-                      ('compatible', cstr('mediatek,mt6781-i2c')),
-                      ('reg', io(base, 0x1000) + io(0x11017000, 0x1000)),
-                      ('interrupt-parent', u32(gic_ph)),
-                      ('interrupts', spi(irq, IRQ_LEVEL_HIGH)),
-                      ('bus-id', u32(n)),
-                      ('imp-cg-bit', u32(n)),
-                      ('clock-frequency', u32(400000)),
-                      ('source-clock', u32(124800000)),
-                      ('clock-div', u32(5)),
-                      ('ext-time-config', u32(0x1801)),
-                  ]) for n, base, irq in ((2, 0x11009000, 0x6b), (4, 0x11011000, 0x6d))
-              ] if camera else []) + [
-                  # Mali-G52 MC2 (live mali@13040000, interrupts SPI 0x112-0x116; GPUP, MMU, JOB, EVENT, PWR):
-                  # MappleGPU.cpp, which does nothing without the boot-arg mp_gpu=1|2.
-                  # MFGPLL in APMIXED 0x1000c000, MFG_CG mfg_cfg 0x13000000, SPM, topckgen, infracfg.
-                  node('gpu', [
-                      ph(),
-                      ('compatible', cstr('mediatek,mt6781-mali')),
-                      ('reg', io(0x13040000, 0x4000) + io(0x13000000, 0x1000) + io(0x10006000, 0x1000) +
-                              io(0x10000000, 0x1000) + io(0x1000c000, 0x1000) + io(0x10001000, 0x1000)),
-                      ('interrupt-parent', u32(gic_ph)),
-                      ('interrupts', spi(0x112, IRQ_LEVEL_HIGH) + spi(0x113, IRQ_LEVEL_HIGH) + spi(0x114, IRQ_LEVEL_HIGH)),
-                  ]),
-                  # CONNSYS WiFi (live wifi@18000000): MT6631WLAN.cpp matches it; launchd starts wifid only with a node named "wlan".
-                  node('wlan', [
-                      ph(),
-                      ('device_type', cstr('wlan')),
-                      ('compatible', cstr('mediatek,mt6781-wlan')),
-                      ('local-mac-address', wifi_mac(ecid)),
-                      ('wifi-vendor', cstr('Murata')),
-                  ]),
-              ]
-          EOF_MERLINX_ADT
           cat > device/xiaomi/merlinx/configs/merlinx_defconfig <<'EOF_MERLINX_DEFCONFIG'
-          # Open Mapple defconfig for the Xiaomi Redmi Note 9 (merlinx, MediaTek MT6768): the common kernel's configuration,
-          # the MT6768's layer (mtk/mt6768/configs/mt6768.config, a copy of mt6781.config so far) and this phone's own.
+          # Open Mapple defconfig for the Xiaomi Redmi Note 9 (merlinx, MediaTek MT6768).
           #include common_defconfig
           #include mt6768.config
           #include merlinx.config
           EOF_MERLINX_DEFCONFIG
           cat > device/xiaomi/merlinx/configs/merlinx.config <<'EOF_MERLINX_CONFIG'
-          # Open Mapple fragment for the Xiaomi Redmi Note 9 (merlinx): what is true of this phone and of no other MT6768.
+          # Open Mapple fragment for the Xiaomi Redmi Note 9 (merlinx).
           CONFIG_DEVICE="merlinx"
-          # volume down on the keypad, volume up and power on the PMIC (mapple.mt6781_keys.c)
           CONFIG_BUTTONS=3
           EOF_MERLINX_CONFIG
-          cat > build/mapple/tools/soc/mt6768.py <<'EOF_MERLINX_SOC'
-          # MediaTek MT6768 (Helio G85), for mkadt.py: its blocks, and the names the MediaTek kernel line matches.
-          # Addresses from the merlinx live FDT (2026-12-17), mt6768.dts (LineageOS, lineage-24.0) and
-          # the 16.5 merlinx loader (mtkloader/mtkdbg.h).
-          NAMES = dict(platform='mapple,platform', io='mapple-io', display='mapple,display', fbcon='mapple-fbcon',
-                       ufs='mapple-ufs', firmware='mapple-shim')
-          # The root's SoC entry and the cores' compatible still say what mapple's tree said; nothing reads them.
-          ROOT_COMPAT = 'mediatek,mt6768'
-          CPU_COMPAT = ('arm,cortex-a55', 'arm,cortex-a75', 'ARM,v8')
-          GICD = (0x0c000000, 0x40000)        # live DT: /interrupt-controller
-          GICR = (0x0c040000, 0x200000)
-          TIMEBASE = 13000000                 # live DT: /timer clock-frequency = 0xc65d40
-          VTIMER_INTID = 27                   # live DT: /timer <GIC_PPI 11>
-          CPU_HZ = (1700000000, 2000000000)   # Cortex-A55 (cpu 0-5), Cortex-A75 (cpu 6-7); 1700/2000 MHz
-          BIG_FROM = 6
-          # merlinx has eMMC (MSDC0 at 0x11230000), not UFS. mkadt wants this entry non-empty; without --ufs
-          # it writes no storage node, so the (wrong-typed) UFS value is never used.
-          UFS = ('mediatek,mt6768-mmc', 0x11230000, 0x1000)
-          EOF_MERLINX_SOC
-          python3 -c "import ast, pathlib; [ast.parse(pathlib.Path(p).read_text()) for p in ('device/xiaomi/merlinx/adt.py', 'build/mapple/tools/soc/mt6768.py')]; print('device files written')"
-      - name: Add the MT6768 machine config to the common kernel
+          find device/xiaomi/merlinx -type f
+      - name: Give the MT6768 layer MT6768's machine config, merlinx's early console and merlinx boot args
         run: |
-          cd open-mapple/kernel/mediatek/common
-          cp config/MASTER.arm64.mt6781 config/MASTER.arm64.mt6768
+          cd open-mapple
           python3 - <<'EOF'
-          import pathlib
+
+          import pathlib, re, subprocess
 
           ROOT = pathlib.Path(".")
-          PEX = ROOT / "pexpert/pexpert/arm64"
+          MT = ROOT / "kernel/mediatek/mt6768"
+          CM = ROOT / "kernel/mediatek/common"
+          MP = ROOT / "kernel/mapple"
+          assert MT.is_dir(), "no kernel/mediatek/mt6768 (the copy of mt6781)"
 
-          MT6768_H = '''/*
-           * Board config for the Xiaomi Redmi Note 9 ("merlinx", MediaTek MT6768 / Helio G85):
+          MT6768_H = r""" * Board config for the Xiaomi Redmi Note 9 ("merlinx", MediaTek MT6768 / Helio G85):
            * 2x Cortex-A75 + 6x Cortex-A55, ARMv8.2, no PAC.
            *
            * Generic ARM like BCM2837 (no APPLE_ARM64_ARCH_FAMILY: none of Apple's
@@ -751,28 +173,30 @@ jobs:
           #define ICC_SRE_SRE                             0x1
           /* End of GICv3 register definitions */
 
-          #endif /* ! _PEXPERT_ARM64_MT6768_H */
-          '''
-          (PEX / "MT6768.h").write_text(MT6768_H)
-          print("wrote", PEX / "MT6768.h")
+          #endif /* ! _PEXPERT_ARM64_MT6768_H */"""
+          (MT / "pexpert/pexpert/arm64").mkdir(parents=True, exist_ok=True)
+          (MT / "pexpert/pexpert/arm64/MT6768.h").write_text(MT6768_H)
+          print("wrote MT6768.h")
 
-          # MT6781.h: both phones are MediaTek's line; the common kernel tests MAPPLE_MEDIATEK.
-          p = PEX / "MT6781.h"
-          s = p.read_text()
-          old = "#define MT6781                     1\n"
-          assert old in s
-          if "MAPPLE_MEDIATEK" not in s:
-              p.write_text(s.replace(old, old + "#define MAPPLE_MEDIATEK            1\n", 1))
-              print("MT6781.h: MAPPLE_MEDIATEK")
+          # MakeInc.boards: the MT6768 machine, merlinx's flags (plain arm64, no PAC, early screen console)
+          (MT / "makedefs/MakeInc.boards").write_text(
+              "MAPPLE_MACHINE_CONFIGS += MT6768\n"
+              "MACHINE_FLAGS_ARM64_MT6768 = -DARM64_BOARD_CONFIG_MT6768 -DMAPPLE_MEDIATEK=1 -march=armv8.2-a+crypto \\\n"
+              "\t-DMAPPLE_PLATFORM=1 -DMAPPLE_UFS_ROOT=1 -DMAPPLE_REPEAT_TLBI=1 -DMAPPLE_FAST_CPUS=1 -DMAPPLE_MEM_HOLES=1 \\\n"
+              "\t-DMERLINX_EARLY_CONSOLE=1\n"
+              "MAPPLE_BOARD_HEADERS += MT6768.h\n"
+              "MAPPLE_NO_VM_UBSAN_VERIFIER = 1\n")
+          print("MakeInc.boards: MT6768")
 
-          # board_config.h: the MT6768 block, next to the MT6781 one.
-          p = PEX / "board_config.h"
-          s = p.read_text()
-          old = "#endif  /* ARM64_BOARD_CONFIG_MT6781 */\n"
-          assert old in s
-          if "MT6768" not in s:
-              block = old + """
-          #ifdef ARM64_BOARD_CONFIG_MT6768
+          # config/MASTER.arm64.mt6768 from the MT6781 one
+          src = MT / "config/MASTER.arm64.mt6781"
+          dst = MT / "config/MASTER.arm64.mt6768"
+          dst.write_text(src.read_text().replace("MT6781", "MT6768"))
+          src.unlink()
+          print("config/MASTER.arm64.mt6768")
+
+          # board_config_mapple.h for MT6768
+          (MT / "pexpert/pexpert/arm64/board_config_mapple.h").write_text(r"""#ifdef ARM64_BOARD_CONFIG_MT6768
           #include <pexpert/arm64/MT6768.h>
 
           #define MAX_L2_CLINE                   6
@@ -781,455 +205,239 @@ jobs:
 
           #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
 
+          /* What this phone ships with; anything on the boot line overrides it (pexpert/gen/bootargs.c). */
+          #define MAPPLE_BOARD_BOOT_ARGS \
+          	"mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3"
+
           #endif  /* ARM64_BOARD_CONFIG_MT6768 */
-          """
-              p.write_text(s.replace(old, block, 1))
-              print("board_config.h: MT6768 block")
+          """)
+          print("board_config_mapple.h: MT6768")
 
-          # pexpert Makefile: install the new header (m26.patch already lists MT6768.h).
-          p = PEX / "Makefile"
+          # MT6781 -> MAPPLE_MEDIATEK in the mapple kernel, the common layer and the MT6768 layer
+          pairs = [
+              ("defined(ARM64_BOARD_CONFIG_MT6781)", "defined(MAPPLE_MEDIATEK)"),
+              ("defined(MT6781)", "defined(MAPPLE_MEDIATEK)"),
+              ("#ifdef ARM64_BOARD_CONFIG_MT6781", "#ifdef MAPPLE_MEDIATEK"),
+              ("#ifdef MT6781\n", "#ifdef MAPPLE_MEDIATEK\n"),
+          ]
+          suffixes = {".c", ".h", ".cpp", ".cc", ".m", ".mm", ".S", ".s"}
+          changed = 0
+          for base in (MP, CM, MT):
+              for path in sorted(base.rglob("*")):
+                  if not path.is_file() or path.suffix not in suffixes:
+                      continue
+                  s = path.read_text(encoding="utf-8", errors="surrogateescape")
+                  n = s
+                  for a, b in pairs:
+                      n = n.replace(a, b)
+                  if n != s:
+                      path.write_text(n, encoding="utf-8", errors="surrogateescape")
+                      changed += 1
+          print("MT6781 guards -> MAPPLE_MEDIATEK in", changed, "files")
+
+          h = CM / "pexpert/pexpert/arm64/MT6781.h"
+          s = h.read_text()
+          if "MAPPLE_MEDIATEK" not in s:
+              m = re.search(r"^#define MT6781[^\n]*\n", s, re.M)
+              assert m, "MT6781 define not found"
+              h.write_text(s[:m.end()] + "#define MAPPLE_MEDIATEK            1\n" + s[m.end():])
+              print("MT6781.h: MAPPLE_MEDIATEK")
+
+          # early screen console: merlinx's LK framebuffer (0x7cdb0000, 1080x2340, pitch 4352)
+          p = MP / "osfmk/arm64/early_console.h"
           s = p.read_text()
-          if "MT6768.h" not in s:
-              old = "\tMT6781.h\n"
-              assert old in s
-              p.write_text(s.replace(old, "\tMT6781.h \\\n\tMT6768.h\n", 1))
-              print("pexpert Makefile: MT6768.h")
-
-          p = ROOT / "makedefs/MakeInc.def"
-          s = p.read_text()
-
-          # Supported machines: MT6768 is already in the list (m26.patch).
-          assert "VMAPPLE MT6781 MT6768" in s, "MT6768 not in SUPPORTED_ARM64_MACHINE_CONFIGS"
-
-          # Flags: its own board config header, plain arm64 (no PAC), MAPPLE_MEDIATEK on the
-          # command line (files such as bsd/kern/amfi_stub.c and libkern/crypto/corecrypto_sha2.c
-          # test it but do not include board_config.h).
-          old = "MACHINE_FLAGS_ARM64_MT6781 = -DARM64_BOARD_CONFIG_MT6781                -march=armv8.2-a+crypto\nMACHINE_FLAGS_ARM64_MT6768 = -DARM64_BOARD_CONFIG_MT6768                -march=armv8.2-a+crypto\n"
-          new = "MACHINE_FLAGS_ARM64_MT6781 = -DARM64_BOARD_CONFIG_MT6781 -DMAPPLE_MEDIATEK=1 -march=armv8.2-a+crypto\nMACHINE_FLAGS_ARM64_MT6768 = -DARM64_BOARD_CONFIG_MT6768 -DMAPPLE_MEDIATEK=1 -march=armv8.2-a+crypto\n"
-          if old in s:
-              s = s.replace(old, new, 1)
-              print("MakeInc.def: MAPPLE_MEDIATEK on the MediaTek flags")
-          else:
-              assert "-DMAPPLE_MEDIATEK=1 -march=armv8.2-a+crypto" in s, "MT6781/MT6768 flags not found"
-
-          # The common kernel keeps three MediaTek-only paths: plain arm64 (no pointer auth),
-          # BearSSL AES includes, and the built-in pthread + HFS provider. MT6768 needs all three.
-          old = "ifneq ($(CURRENT_MACHINE_CONFIG),MT6781)\n"
-          if old in s:
-              s = s.replace(old, "ifeq (,$(filter MT6781 MT6768,$(CURRENT_MACHINE_CONFIG)))\n", 1)
-              print("MakeInc.def: plain arm64 for MT6768")
-          else:
-              assert "ifeq (,$(filter MT6781 MT6768,$(CURRENT_MACHINE_CONFIG)))" in s
-          p.write_text(s)
-
-          for rel in ["libkern/conf/Makefile.template", "bsd/conf/Makefile.template"]:
-              p = ROOT / rel
-              s = p.read_text()
-              old = "ifeq ($(CURRENT_MACHINE_CONFIG),MT6781)\n"
-              if old in s:
-                  p.write_text(s.replace(old, "ifneq (,$(filter MT6781 MT6768,$(CURRENT_MACHINE_CONFIG)))\n", 1))
-                  print("patched:", rel)
-          EOF
-      - name: MediaTek guards in the common kernel -> MAPPLE_MEDIATEK
-        run: |
-          cd open-mapple/kernel/mediatek/common
-          python3 - <<'EOF'
-          import pathlib
-          import re
-
-          # The common kernel tests the SoC with defined(MT6781) or ARM64_BOARD_CONFIG_MT6781.
-          # Both phones are MediaTek's line: MT6781.h and MT6768.h define MAPPLE_MEDIATEK,
-          # and the tests become defined(MAPPLE_MEDIATEK). MT6781 behaves as before.
-          pat_defined = re.compile(r"defined\s*\(\s*MT6781\s*\)")
-          pat_config = re.compile(r"defined\s*\(\s*ARM64_BOARD_CONFIG_MT6781\s*\)")
-          suffixes = {".c", ".h", ".cpp", ".cc", ".m", ".mm", ".S", ".s", ".master"}
-          files = 0
-          hits = 0
-          for path in sorted(pathlib.Path(".").rglob("*")):
-              if not path.is_file() or path.suffix not in suffixes:
-                  continue
-              s = path.read_text(encoding="utf-8", errors="surrogateescape")
-              n = pat_config.sub("defined(MAPPLE_MEDIATEK)", s)
-              n = pat_defined.sub("defined(MAPPLE_MEDIATEK)", n)
-              n = n.replace("#ifdef ARM64_BOARD_CONFIG_MT6781", "#ifdef MAPPLE_MEDIATEK")
-              if n != s:
-                  path.write_text(n, encoding="utf-8", errors="surrogateescape")
-                  files += 1
-                  hits += sum(1 for a, b in zip(s.splitlines(), n.splitlines()) if a != b)
-          print("common: MediaTek guards updated in", files, "files,", hits, "lines")
-
-          left = []
-          for path in sorted(pathlib.Path(".").rglob("*")):
-              if not path.is_file() or path.suffix not in suffixes:
-                  continue
-              s = path.read_text(encoding="utf-8", errors="surrogateescape")
-              for i, line in enumerate(s.splitlines(), 1):
-                  if ("defined" in line or "#ifdef" in line) and ("MT6781" in line or "ARM64_BOARD_CONFIG_MT6781" in line):
-                      left.append(f"{path}:{i}: {line}")
-          if left:
-              raise SystemExit("MT6781 guards left:\n" + "\n".join(left))
-          EOF
-      - name: Enable the merlinx early screen console (early boot marks and panics)
-        run: |
-          cd open-mapple/kernel/mediatek/common
-          python3 - <<'EOF'
-          import pathlib
-
-          # The viva early console: build it for this board too.
-          for rel in ["osfmk/arm64/early_console.c", "osfmk/arm64/early_console.h",
-                      "osfmk/arm64/arm_vm_init.c", "osfmk/arm64/start.s", "osfmk/kern/debug.c"]:
-              p = pathlib.Path(rel)
-              s = p.read_text()
-              n = s.replace(" && defined(VIVA_EARLY_CONSOLE)", "")
-              assert n != s, rel
-              p.write_text(n)
-
-          # merlinx's LK framebuffer: 0x7cdb0000, 1080x2340, pitch 4352; its 32 MB block starts at 0x7c000000.
-          p = pathlib.Path("osfmk/arm64/early_console.h")
-          s = p.read_text()
-          assert "0x7bc10000ULL" in s and "0x7a000000ULL" in s and "948u" in s
-          s = s.replace("0x7bc10000ULL", "0x7cdb0000ULL").replace("0x7a000000ULL", "0x7c000000ULL").replace("948u", "2340u")
-          p.write_text(s)
-
-          p = pathlib.Path("osfmk/arm64/start.s")
-          s = p.read_text()
-          assert "MOV64\tx0, (0x7bc10000 + 2368 * 4352)" in s
-          assert "MOV64\tx10, 0x7a000000" in s
-          s = s.replace("MOV64\tx0, (0x7bc10000 + 2368 * 4352)", "MOV64\tx0, (0x7cdb0000 + 2308 * 4352)")
-          s = s.replace("MOV64\tx10, 0x7a000000", "MOV64\tx10, 0x7c000000")
-          p.write_text(s)
-
-          # m26.patch added a second arm_slide_rebase_and_sign_image(): keep one.
-          p = pathlib.Path("osfmk/arm/arm_init.c")
-          s = p.read_text()
-          dup = "\tarm_slide_rebase_and_sign_image();\n\tarm_slide_rebase_and_sign_image();\n"
-          assert dup in s
-          p.write_text(s.replace(dup, "\tarm_slide_rebase_and_sign_image();\n", 1))
-          print("merlinx early screen console enabled")
-          EOF
-      - name: Adapt the MT6768 SoC layer (copied from MT6781)
-        run: |
-          cd open-mapple/kernel/mediatek/mt6768
-          python3 - <<'EOF'
-          import pathlib
-          import re
-
-          pat_defined = re.compile(r"defined\s*\(\s*MT6781\s*\)")
-          pat_config = re.compile(r"defined\s*\(\s*ARM64_BOARD_CONFIG_MT6781\s*\)")
-          for path in sorted(pathlib.Path(".").rglob("*")):
-              if not path.is_file() or path.suffix not in {".c", ".h", ".cpp"}:
-                  continue
-              s = path.read_text(encoding="utf-8", errors="surrogateescape")
-              n = pat_defined.sub("defined(MAPPLE_MEDIATEK)", s)
-              n = pat_config.sub("defined(MAPPLE_MEDIATEK)", n)
-              if n != s:
-                  path.write_text(n, encoding="utf-8", errors="surrogateescape")
-                  print("guards:", path)
-
-          p = pathlib.Path("osfmk/arm64/mt6781_cpufreq.c")
-          s = p.read_text()
-
-          # PLLs: MT6768's cpufreq_v1, mach/mt6768/mtk_cpufreq_platform.c (apmixed 0x1000c000):
-          # ARMPLL_LL_CON1 +0x21c, ARMPLL_L_CON1 +0x20c, CCIPLL_CON1 +0x22c.
-          old = "static const uint64_t kPllCon1[NDOM] = { 0x1000c204, 0x1000c214, 0x1000c2a4 };"
-          new = "static const uint64_t kPllCon1[NDOM] = { 0x1000c21c, 0x1000c20c, 0x1000c22c };"
+          assert "MERLINX_EARLY_CONSOLE" not in s
+          old = "#if defined(MAPPLE_EARLY_CONSOLE) && defined(VIVA_EARLY_CONSOLE)\n"
           assert old in s
-          s = s.replace(old, new, 1)
+          new = ("#if defined(MERLINX_EARLY_CONSOLE)\n"
+                 "#define EARLY_CONSOLE             1\n"
+                 "#define EARLY_CONSOLE_FB_PHYS     0x7cdb0000\n"
+                 "#define EARLY_CONSOLE_FB_BLOCK    0x7c000000\n"
+                 "#define EARLY_CONSOLE_FB_ROWBYTES 4352\n"
+                 "#define EARLY_CONSOLE_FB_ROWS     2340\n"
+                 "#define EARLY_CONSOLE_STAGE0      (0x7cdb0000 + 2308 * 4352)\n"
+                 "#elif defined(MAPPLE_EARLY_CONSOLE) && defined(VIVA_EARLY_CONSOLE)\n")
+          p.write_text(s.replace(old, new, 1))
+          print("early_console.h: MERLINX block")
 
-          # Built-in OPP tables: MT6768's own, from mach/mt6768/mtk_cpufreq_opp_table.h
-          # (segment 6768) and opp_tbl_method_*_6768. {MHz, vsel, posdiv}; index 0 is fastest.
-          # vsel = (volt - 500 mV) / 6.25 mV (MT6358 Vproc); LK's tables (mp_dvfs_tbl=) still win.
-          start = s.index("static const struct mapple_opp kBuiltinLL[NOPP] = {")
-          end = s.index("enum { DOM_LL, DOM_BIG, DOM_CCI, NDOM };")
-          tables = '''static const struct mapple_opp kBuiltinLL[NOPP] = {
-          	{ 1700, 74, 2 }, { 1625, 69, 2 }, { 1500, 63, 2 }, { 1450, 61, 2 }, { 1375, 57, 2 }, { 1325, 55, 2 },
-          	{ 1275, 53, 2 }, { 1175, 48, 2 }, { 1100, 44, 2 }, { 1050, 42, 2 }, { 999, 39, 2 }, { 950, 37, 2 },
-          	{ 900, 35, 2 }, { 850, 32, 4 }, { 774, 28, 4 }, { 500, 24, 4 },
-          };
-          static const struct mapple_opp kBuiltinBig[NOPP] = {
-          	{ 2000, 94, 1 }, { 1950, 92, 1 }, { 1900, 90, 1 }, { 1850, 88, 1 }, { 1800, 85, 1 }, { 1710, 80, 1 },
-          	{ 1621, 75, 1 }, { 1532, 69, 2 }, { 1443, 64, 2 }, { 1354, 59, 2 }, { 1295, 55, 2 }, { 1176, 48, 2 },
-          	{ 1087, 43, 2 }, { 998, 37, 2 }, { 909, 32, 2 }, { 850, 28, 2 },
-          };
-          static const struct mapple_opp kBuiltinCCI[NOPP] = {
-          	{ 1187, 81, 2 }, { 1120, 64, 2 }, { 1049, 60, 2 }, { 1014, 58, 2 }, { 961, 54, 2 }, { 909, 51, 2 },
-          	{ 856, 48, 2 }, { 821, 45, 2 }, { 768, 42, 2 }, { 733, 40, 4 }, { 698, 37, 4 }, { 663, 35, 4 },
-          	{ 628, 33, 4 }, { 593, 31, 4 }, { 558, 28, 4 }, { 500, 24, 4 },
-          };
+          subprocess.run(["git", "-C", str(MT), "add", "-A"], check=True)
+          print("mt6768 layer: files added to the git index")
+          EOF
+          grep -rn 'MAPPLE_MEDIATEK' kernel/mediatek/mt6768/makedefs/MakeInc.boards
+      - name: Teach the 18.7 line's mkadt.py about merlinx (ADT)
+        run: |
+          cat > "$GITHUB_WORKSPACE/patch_mkadt_merlinx.py" <<'PYEOF_MKADT'
+          #!/usr/bin/env python3
+          """Patch a copy of Open Mapple's 18.7-line tools/mkadt.py to know the Xiaomi Redmi Note 9 (merlinx)."""
+          import pathlib, sys
 
+          TOOLS = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "tools18")
+
+          M_CONST = '''
+          # --merlinx: Xiaomi Redmi Note 9 (merlinx, MT6768 / Helio G85). 6 GB of RAM, 0xc0000000-0x1bfffffff;
+          # /proc/iomem: kernel RAM 0xc0000000..0x1bfff5fff with 0x197400000..0x1beffffff reserved, so XNU gets
+          # 0xc0000000 up to 0x197400000. LK's framebuffer: mblock-15-framebuffer at 0x7cdb0000, 1080x2340, pitch 4352.
+          MERLINX_PHYS_BASE, MERLINX_MEM_SIZE = 0xc0000000, 0x197400000 - 0xc0000000
+          MERLINX_FB, MERLINX_FB_STRIDE, MERLINX_FB_H = 0x7cdb0000, 1088 * 4, 2340
+          MERLINX_FB_SIZE = (MERLINX_FB_STRIDE * MERLINX_FB_H + 0x3fff) & ~0x3fff
+          MERLINX_ECID = 0x4d524c5800000001  # 'MRLX' + 1, synthetic
           '''
-          s = s[:start] + tables + s[end:]
-          s = s.replace("#define FLOOR_IDX       14      /* LL 774, big 835, CCI 560: the lowest OPPs are not used */",
-                        "#define FLOOR_IDX       14      /* LL 774, big 909, CCI 558: the lowest OPPs are not used */", 1)
 
-          # Thermal: merlinx has TSCPU, not LVTS (the MT6781 sensors at 0x1100b000). Do not
-          # touch those registers at boot: mp_therm defaults to 0. mp_therm=1 still tries LVTS.
-          old = "\tunsigned th = 1;\n"
-          new = "\tunsigned th = 0;       /* MT6768 (merlinx): TSCPU, not LVTS; mp_therm=1 still tries LVTS */\n"
-          assert s.count(old) == 1
-          s = s.replace(old, new, 1)
-          p.write_text(s)
-          print("mt6781_cpufreq.c: MT6768 PLLs and OPP tables")
+          M_DEVICES = '''
 
-          # GPU probe (development only): MT6768 values, from the LineageOS mt6768 sources
-          # (clk-mt6768.c, clk-mt6768-pg.c, gpufreq_mt6768.c) and merlinx's device tree.
-          p = pathlib.Path("osfmk/arm64/mtk_gpu_probe.c")
+          def merlinx_devices(ph, phandle, gic_ph, ecid, camera=False):
+              """merlinx /arm-io devices: MT6768 blocks, its own keys; no touch node yet (the panel's touch
+              controller on SPI0 has no Open Mapple driver)."""
+              io = lambda pa, size: u64(pa - SOC_BASE, size)
+              eint_ph = next(phandle)
+              return [
+                  # Volume down is bit 1 of KP_MEM1 here (live kp@10010000: kpd-hw-init-map 0x72, IRQ SPI 0x49);
+                  # power and volume up are the PMIC's keys.
+                  node('keypad', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6781-keypad')),
+                      ('reg', io(0x10010000, 0x1000)),
+                      ('interrupt-parent', u32(gic_ph)),
+                      ('interrupts', spi(0x49, IRQ_EDGE_RISING)),
+                      ('keymap', u32(1, HID_CSMR_VOLUME_DOWN)),
+                  ]),
+                  # live DT pinctrl: EINT interrupt SPI 0xba level high; PMIC EINT 144.
+                  node('eint', [
+                      ('AAPL,phandle', u32(eint_ph)),
+                      ('compatible', cstr('mediatek,mt6781-eint')),
+                      ('reg', io(0x1000b000, 0x1000)),
+                      ('interrupt-controller', b''),
+                      ('#interrupt-cells', u32(2)),
+                      ('interrupt-parent', u32(gic_ph)),
+                      ('interrupts', spi(0xba, IRQ_LEVEL_HIGH)),
+                  ]),
+                  # live DT pwrap@1000d000 with mt6358-pmic (MT6358, same register family as MT6366):
+                  # key 0 PWRKEY = power, 1 HOMEKEY = volume up.
+                  node('pwrap', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6781-pwrap')),
+                      ('reg', io(0x1000d000, 0x1000)),
+                  ], [node('pmic', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6366-pmic')),
+                      ('interrupt-parent', u32(eint_ph)),
+                      ('interrupts', u32(144, IRQ_LEVEL_HIGH)),
+                  ], [node('keys', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6366-keys')),
+                      ('keymap', u32(0, HID_CSMR_POWER, 1, HID_CSMR_VOLUME_UP)),
+                  ])])]),
+                  # GPIO 0x10005000 (live DT gpio@10005000). Output pin 160: LM3697 backlight enable on I2C0.
+                  node('gpio', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6781-gpio')),
+                      ('reg', io(0x10005000, 0x1000)),
+                      ('output-pins', u32(160)),
+                  ]),
+                  # --camera: libMobileGestalt's rear-facing-camera and still-camera are /arm-io/isp's camera-rear.
+                  node('isp', [ph(), ('camera-rear', u32(1))]),
+              ] + ([
+                  # the camera's buses: I2C2 (live i2c2@11009000, SPI 0x6b), I2C4 (live i2c4@11011000, SPI 0x6d).
+                  node(f'i2c{n}', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6781-i2c')),
+                      ('reg', io(base, 0x1000) + io(0x11017000, 0x1000)),
+                      ('interrupt-parent', u32(gic_ph)),
+                      ('interrupts', spi(irq, IRQ_LEVEL_HIGH)),
+                      ('bus-id', u32(n)),
+                      ('imp-cg-bit', u32(n)),
+                      ('clock-frequency', u32(400000)),
+                      ('source-clock', u32(124800000)),
+                      ('clock-div', u32(5)),
+                      ('ext-time-config', u32(0x1801)),
+                  ]) for n, base, irq in ((2, 0x11009000, 0x6b), (4, 0x11011000, 0x6d))
+              ] if camera else []) + [
+                  # Mali-G52 MC2 (live mali@13040000, interrupts SPI 0x112-0x114):
+                  # MappleGPU.cpp, which does nothing without the boot-arg mp_gpu=1|2.
+                  node('gpu', [
+                      ph(),
+                      ('compatible', cstr('mediatek,mt6781-mali')),
+                      ('reg', io(0x13040000, 0x4000) + io(0x13000000, 0x1000) + io(0x10006000, 0x1000) +
+                              io(0x10000000, 0x1000) + io(0x1000c000, 0x1000) + io(0x10001000, 0x1000)),
+                      ('interrupt-parent', u32(gic_ph)),
+                      ('interrupts', spi(0x112, IRQ_LEVEL_HIGH) + spi(0x113, IRQ_LEVEL_HIGH) + spi(0x114, IRQ_LEVEL_HIGH)),
+                  ]),
+                  # CONNSYS WiFi (live wifi@18000000): MT6631WLAN.cpp matches it; launchd starts wifid only with a node named "wlan".
+                  node('wlan', [
+                      ph(),
+                      ('device_type', cstr('wlan')),
+                      ('compatible', cstr('mediatek,mt6781-wlan')),
+                      ('local-mac-address', wifi_mac(ecid)),
+                      ('wifi-vendor', cstr('Murata')),
+                  ]),
+              ]
+          '''
+
+          p = TOOLS / "mkadt.py"
           s = p.read_text()
+
+          if "MERLINX_PHYS_BASE" in s:
+              print("mkadt.py: already patched")
+              sys.exit(0)
 
           def rep(old, new, n=1):
               global s
-              assert s.count(old) == n, old
+              assert s.count(old) == n, ("not found exactly once: " + old[:80], s.count(old))
               s = s.replace(old, new, n)
 
-          rep("#define MFGCFG          0x13fbf000ull\n#define MALI            0x13000000ull\n",
-              "#define MFGCFG          0x13000000ull           /* mfg_cfg@13000000 */\n#define MALI            0x13040000ull           /* mali@13040000 */\n")
-          rep(" * The realme 8i's Mali-G57 MC2 before any driver:", " * merlinx's Mali-G52 MC2 (MT6768) before any driver:")
-          rep("#define TOPCK_CLK_CFG_0 0x10000040ull           /* mfg_sel bits 17:16 (1 = mfgpll), bit 23 clock off */\n#define MFGPLL_CON0     0x1000c250ull           /* bit 0 enable */\n#define MFGPLL_CON1     0x1000c254ull           /* posdiv 26:24, PCW 21:0 */\n#define MFGPLL_PWR_CON0 0x1000c25cull           /* bit 0 power on, bit 1 isolation */\n#define MFGPLL_300MHZ   0x031713b1u\n",
-              "#define TOPCK_CLK_CFG_1 0x10000050ull           /* mfg_sel bits 1:0: 0 clk26m, 1 mfgpll, 2 syspll_d3, 3 univpll_d3 */\n#define MFGPLL_CON0     0x1000c248ull           /* bit 0 enable (MT6768 APMIXED 0x1000c000, clk-mt6768.c) */\n#define MFGPLL_CON1     0x1000c24cull           /* posdiv 26:24, PCW 21:0 */\n#define MFGPLL_CON3     0x1000c254ull           /* bit 0 power on, bit 1 isolation */\n#define MFGPLL_300MHZ   0x031713b1u             /* 26 MHz * PCW / 2^14 / 8 = 300 MHz */\n")
-          rep("#define GPU_ID_G57_MC2  0x90930010u             /* Android's kbase: \"arch 9.0.9 r0p1\" */\n#define SHADERS_SPACED  0x5u                    /* cores 0 and 2 (Android: shader_present=5) */\n",
-              "#define GPU_ID_G52_MC2  0x74021000u             /* Mali-G52 r1p0, product 0x7002 = G52 */\n#define SHADERS_MC2     0x3u                    /* two shader cores (Android: shader_present=3) */\n")
-          rep("#define PWR_STATUS      0x16c\n#define PWR_STATUS_2ND  0x170\n#define MFG_PWR_CON(n)  (0x308 + 4 * (n))\n#define MFG_BIT(n)      (1u << (2 + (n)))\n",
-              "#define PWR_STATUS      0x180                  /* MT6768 (MT6781: 0x16c) */\n#define PWR_STATUS_2ND  0x184                  /* MT6768 (MT6781: 0x170) */\n/* MT6768 MFG domains in power-up order (clk-mt6768-pg.c): MFG_ASYNC, MFG, MFG_CORE0, MFG_CORE1. */\n/* SPM con offset, status bit in PWR_STATUS / PWR_STATUS_2ND, SRAM power-down bit. */\nstatic const struct { uint32_t con; uint32_t bit; bool sram; } gMfgDom[4] = {\n\t{ 0x334, 1u << 14, false },             /* MFG_ASYNC_PWR_CON */\n\t{ 0x338, 1u << 11, true },              /* MFG_PWR_CON */\n\t{ 0x34c, 1u << 12, true },              /* MFG_CORE0_PWR_CON */\n\t{ 0x310, 1u << 13, true },              /* MFG_CORE1_PWR_CON */\n};\n")
-          rep("/* MFG1's bus protection steps, set in this order before it powers off (released in reverse when it powers on) */\nstatic const struct { uint32_t set, sta, mask; } gProt[4] = {\n\t{ PROT1_SET, PROT1_STA1, 0x18000000 }, { PROT_SET, PROT_STA1, 0x00600000 },\n\t{ PROT_SET, PROT_STA1, 0x02000000 }, { PROT1_SET, PROT1_STA1, 0x20000000 },\n};\n",
-              "/* MFG's bus protection steps (clk-mt6768-pg.c, both in INFRACFG PROT, acked in PROT_STA1):\n * step 1 bit 25, step 2 bits 21 and 22. Set before MFG powers off, released in reverse. */\nstatic const struct { uint32_t set, sta, mask; } gProt[2] = {\n\t{ PROT_SET, PROT_STA1, 1u << 25 }, { PROT_SET, PROT_STA1, (1u << 21) | (1u << 22) },\n};\n")
-          rep("TOPCK_CLK_CFG_0), p0 = rd(MFGPLL_CON0), p1 = rd(MFGPLL_CON1), pp = rd(MFGPLL_PWR_CON0);",
-              "TOPCK_CLK_CFG_1), p0 = rd(MFGPLL_CON0), p1 = rd(MFGPLL_CON1), p3 = rd(MFGPLL_CON3);")
-          rep("(pp & 3) == 1 && ((ck >> 16) & 3) == 1 &&\n\t    !(ck & (1u << 23));",
-              "(p3 & 3) == 1 && (ck & 3) == 1;")
-          rep("p0, p1, pp, (ck >> 16) & 3, (ck & (1u << 23)) ? \" (off)\" : \"\", pll ?",
-              "p0, p1, p3, ck & 3, \"\", pll ?")
-          rep("con1 0x%08x pwr 0x%08x, mfg_sel %u%s: %s", "con1 0x%08x con3 0x%08x, mfg_sel %u%s: %s")
-          rep("MFG0-3 power status 0x%x / 0x%x", "MFG domain status 0x%x / 0x%x")
-          rep("on |= (st & MFG_BIT(n)) ? 1u << n : 0;\n\t\ton2 |= (st2 & MFG_BIT(n)) ? 1u << n : 0;",
-              "on |= (st & gMfgDom[n].bit) ? 1u << n : 0;\n\t\ton2 |= (st2 & gMfgDom[n].bit) ? 1u << n : 0;")
-          rep("rd(SPM + MFG_PWR_CON(0)), rd(SPM + MFG_PWR_CON(1)), rd(SPM + MFG_PWR_CON(2)),\n\t    rd(SPM + MFG_PWR_CON(3))",
-              "rd(SPM + gMfgDom[0].con), rd(SPM + gMfgDom[1].con), rd(SPM + gMfgDom[2].con),\n\t    rd(SPM + gMfgDom[3].con)")
-          rep("uint64_t con = SPM + MFG_PWR_CON(n);", "uint64_t con = SPM + gMfgDom[n].con;", 2)
-          rep("for (int i = 0; i < 4; i++) {", "for (int i = 0; i < 2; i++) {")
-          rep("\t\twr(con, rd(con) | PWR_SRAM_PDN);\n\t\tif (!poll_ms(con, PWR_SRAM_ACK, PWR_SRAM_ACK)) {\n\t\t\tSAY(\"  MFG%d: no SRAM power-down ack\\n\", n);\n\t\t}\n",
-              "\t\tif (gMfgDom[n].sram) {\n\t\t\twr(con, rd(con) | PWR_SRAM_PDN);\n\t\t\tif (!poll_ms(con, PWR_SRAM_ACK, PWR_SRAM_ACK)) {\n\t\t\t\tSAY(\"  MFG domain %d: no SRAM power-down ack\\n\", n);\n\t\t\t}\n\t\t}\n")
-          rep("\t\tif (!poll_ms(SPM + PWR_STATUS, MFG_BIT(n), 0) || !poll_ms(SPM + PWR_STATUS_2ND, MFG_BIT(n), 0)) {",
-              "\t\tif (!poll_ms(SPM + PWR_STATUS, gMfgDom[n].bit, 0) || !poll_ms(SPM + PWR_STATUS_2ND, gMfgDom[n].bit, 0)) {")
-          rep("\t\t\tif (!poll_ms(SPM + PWR_STATUS, MFG_BIT(n), MFG_BIT(n)) || !poll_ms(SPM + PWR_STATUS_2ND, MFG_BIT(n), MFG_BIT(n))) {",
-              "\t\t\tif (!poll_ms(SPM + PWR_STATUS, gMfgDom[n].bit, gMfgDom[n].bit) || !poll_ms(SPM + PWR_STATUS_2ND, gMfgDom[n].bit, gMfgDom[n].bit)) {")
-          rep("\t\t\twr(con, rd(con) & ~PWR_SRAM_PDN);\n\t\t\tif (!poll_ms(con, PWR_SRAM_ACK, 0)) {\n\t\t\t\tSAY(\"gpu power: MFG%d no SRAM ack (pwr_con 0x%08x): stopped, reboot to undo\\n\", n, rd(con));\n\t\t\t\treturn;\n\t\t\t}\n",
-              "\t\t\tif (gMfgDom[n].sram) {\n\t\t\t\twr(con, rd(con) & ~PWR_SRAM_PDN);\n\t\t\t\tif (!poll_ms(con, PWR_SRAM_ACK, 0)) {\n\t\t\t\t\tSAY(\"gpu power: MFG domain %d no SRAM ack (pwr_con 0x%08x): stopped, reboot to undo\\n\", n, rd(con));\n\t\t\t\t\treturn;\n\t\t\t\t}\n\t\t\t}\n")
-          rep("\t\t\tif (n == 1) {           /* MFG1's bus protection, released in reverse of the order it is set */\n\t\t\t\twr(INFRA + PROT1_CLR, 0x20000000);\n\t\t\t\twr(INFRA + PROT_CLR, 0x02000000);\n\t\t\t\twr(INFRA + PROT_CLR, 0x00600000);\n\t\t\t\twr(INFRA + PROT1_CLR, 0x18000000);\n\t\t\t}\n",
-              "\t\t\tif (n == 1) {           /* MFG's bus protection, released in reverse of the order it is set */\n\t\t\t\twr(INFRA + PROT_CLR, gProt[1].mask);\n\t\t\t\twr(INFRA + PROT_CLR, gProt[0].mask);\n\t\t\t}\n")
-          rep("bool ok = id == GPU_ID_G57_MC2 && sh == SHADERS_SPACED && !(cg & 1);",
-              "bool ok = id == GPU_ID_G52_MC2 && sh == SHADERS_MC2 && !(cg & 1);")
-          rep("cg, id, GPU_ID_G57_MC2, sh, SHADERS_SPACED, ok ? \"the Mali-G57 MC2 as expected\" : \"MISMATCH\");",
-              "cg, id, GPU_ID_G52_MC2, sh, SHADERS_MC2, ok ? \"the Mali-G52 MC2 as expected\" : \"MISMATCH\");")
-          rep("\"gpu power: %s; MFG0-3 status 0x%x / 0x%x, MFGPLL con0 0x%08x (rails untouched)\\n\",\n\t    down ? \"powered down again\" : \"NOT all powered down (reboot to undo)\", (rd(SPM + PWR_STATUS) >> 2) & 0xf,\n\t    (rd(SPM + PWR_STATUS_2ND) >> 2) & 0xf, rd(MFGPLL_CON0));",
-              "\"gpu power: %s; MFG domain status 0x%x / 0x%x, MFGPLL con0 0x%08x (rails untouched)\\n\",\n\t    down ? \"powered down again\" : \"NOT all powered down (reboot to undo)\", (rd(SPM + PWR_STATUS) >> 11) & 0xf,\n\t    (rd(SPM + PWR_STATUS_2ND) >> 11) & 0xf, rd(MFGPLL_CON0));")
-          p.write_text(s)
-          print("mtk_gpu_probe.c: MT6768 GPU clock, power domains and G52 identity")
+          marker = "BOOT_MANIFEST_HASH = hashlib.sha384"
+          assert marker in s
+          s = s.replace(marker, M_CONST + "\n" + marker, 1)
 
-          # mfgcfg on MT6768 (clk-mt6768.c): one clock, BG3D (CG_CON 0x000, SET 0x004, CLR 0x008,
-          # bit 0). There are no ASYNC_CON, GLOBAL_CON, QCHANNEL_CON, BUS_IDLE, I2M or timestamp
-          # registers there (those writes came from ios-viva's VivaGPU.cpp on MT6781). Remove them.
-          p = pathlib.Path("osfmk/arm64/mtk_gpu_probe.c")
-          s = p.read_text()
-          rep(" * merlinx's Mali-G52 MC2 (MT6768) before any driver: what LK leaves (boot-arg mp_gpuprobe=1, link `gpu probe`) and the GPU\n"
-              " * powered as LK left its supply (mp_gpuprobe=2, link `gpu power`): MFG0-3 on, mfgcfg set up, GPU_ID and SHADER_PRESENT\n"
-              " * read, then its interrupts masked and the domains powered down again (MFGPLL and the rails stay as LK left them).\n"
-              " * Never a PMIC write: VGPU and VSRAM_GPU stay at LK's levels, MFGPLL at LK's 300 MHz. Anything not as expected\n"
-              " * refuses before the first write.\n"
-              " *\n"
-              " * Registers and order from MediaTek's mt6781 clock/power-domain sources and the realme 8i device tree (read for\n"
-              " * addresses and order only) and from ios-viva's VivaGPU.cpp.\n",
-              " * merlinx's Mali-G52 MC2 (MT6768) before any driver: what LK leaves (boot-arg mp_gpuprobe=1, link `gpu probe`) and the GPU\n"
-              " * powered as LK left its supply (mp_gpuprobe=2, link `gpu power`): the MFG domains on, GPU_ID and SHADER_PRESENT\n"
-              " * read, then its interrupts masked and the domains powered down again (MFGPLL and the rails stay as LK left them).\n"
-              " * Never a PMIC write: VGPU and VSRAM_GPU (MT6358) stay at LK's levels, MFGPLL at LK's 300 MHz. Anything not as\n"
-              " * expected refuses before the first write.\n"
-              " *\n"
-              " * Registers and order from MediaTek's mt6768 clock/power-domain sources, the mt6768 device tree (read for\n"
-              " * addresses and order only) and MappleGPU.cpp. MT6768's mfgcfg has one clock gate, BG3D.\n")
-          rep("/* The domains off again, MFG3 to MFG0, as MappleGPU's mfgOff without its PLL and rail steps. false: something was left on. */\n",
-              "/* The domains off again, last to first (MFG_CORE1, CORE0, MFG, ASYNC), as MappleGPU's mfgOff without its PLL and rail steps. false: something was left on. */\n")
-          rep("\twr(SPM + SPM_KEY_REG, SPM_KEY);\n\twr(MFGCFG + 0x0b4, 1);                                          /* QCHANNEL_CON */\n"
-              "\twr(MFGCFG + 0x170, 3);                                          /* BUS_IDLE_CON */\n"
-              "\tif (!poll_ms(MFGCFG + 0x178, 1u << 2, 1u << 2)) {\n"
-              "\t\tSAY(\"  GPU bus not idle (0x%08x)\\n\", rd(MFGCFG + 0x178));\n"
-              "\t}\n"
-              "\twr(MFGCFG + 0x004, 1u << 0);                                    /* CG_SET: BG3D clock off */\n",
-              "\twr(SPM + SPM_KEY_REG, SPM_KEY);\n\twr(MFGCFG + 0x004, 1u << 0);                                    /* CG_SET: BG3D clock off */\n")
-          rep("\t\t\t\t\tSAY(\"  MFG1: bus protection step %d not acknowledged (0x%08x): MFG0-1 left on\\n\", i + 1,\n",
-              "\t\t\t\t\tSAY(\"  MFG: bus protection step %d not acknowledged (0x%08x): domains left on\\n\", i + 1,\n")
-          rep("/* Step 2: the four domains on (as MediaTek's power-domain driver and MappleGPU's mtcmosOn), then mfgcfg as gpufreq sets\n"
-              " * it up, then the Mali's identity. */\n",
-              "/* Step 2: the four domains on (as MediaTek's power-domain driver and MappleGPU's mtcmosOn), then the\n"
-              " * BG3D clock on, then the Mali's identity. */\n")
-          rep("\t\twr(MFGCFG + 0x008, 1u << 0);                                    /* CG_CLR: BG3D clock */\n"
-              "\t\twr(MFGCFG + 0x020, rd(MFGCFG + 0x020) | (0xfu << 22));          /* ASYNC_CON */\n"
-              "\t\twr(MFGCFG + 0x0b0, rd(MFGCFG + 0x0b0) & ~((1u << 10) | (1u << 9)));     /* GLOBAL_CON */\n"
-              "\t\twr(MFGCFG + 0x0b4, rd(MFGCFG + 0x0b4) | (1u << 4));             /* QCHANNEL_CON */\n"
-              "\t\twr(MFGCFG + 0x0b0, rd(MFGCFG + 0x0b0) & ~((1u << 19) | (1u << 8)));\n"
-              "\t\twr(MFGCFG + 0x024, rd(MFGCFG + 0x024) | 1u);                    /* ASYNC_CON_1 */\n"
-              "\t\twr(MFGCFG + 0xf60, rd(MFGCFG + 0xf60) | 1u);                    /* I2M protector */\n"
-              "\t\twr(MFGCFG + 0x130, 1);                                          /* timestamp */\n"
-              "\t\twr(INFRA + ACP_CON, rd(INFRA + ACP_CON) | (1u << 9));\n"
-              "\t}\n",
-              "\t\twr(MFGCFG + 0x008, 1u << 0);                                    /* CG_CLR: BG3D clock */\n"
-              "\t}\n")
-          p.write_text(s)
-          print("mtk_gpu_probe.c: MT6768 mfgcfg has only the BG3D clock gate")
+          rep("def build(seed=None, qemu=False, highmem=False, viva=False, mapple_ufs=False, spaced=False, audio=False, haptics=False,\n          torch=False, camera=False, resize=False, bluetooth=False, cam_buses=False, baseband=False):",
+              "def build(seed=None, qemu=False, highmem=False, viva=False, mapple_ufs=False, spaced=False, merlinx=False, audio=False, haptics=False,\n          torch=False, camera=False, resize=False, bluetooth=False, cam_buses=False, baseband=False):")
 
-          # Hardware JPEG encoder (jpgenc): MT6768 values, from mt6768.dts and clk-mt6768.c /
-          # clk-mt6768-pg.c. Same JPEG register layout as MT6781.
-          p = pathlib.Path("iokit/Kernel/arm/MTKJPEGHW.cpp")
-          s = p.read_text()
-          rep(" * MT6781: the hardware JPEG encoder (jpgenc@17030000) driven with physical addresses (MTKJPEG.h).\n",
-              " * MT6768 (merlinx): the hardware JPEG encoder (jpgenc@17030000) driven with physical addresses (MTKJPEG.h).\n")
-          rep(" * Sequence validated by hand on the phone over the USB link (2026-11-05, gpu/docs/JPGENC-MT6781.md): venc_sel\n"
-              " * mux = mainpll_d3, VEN MTCMOS on (SPM VEN_PWR_CON 0x10006348: PWR_ON, PWR_ON_2ND, status bit 18 in\n"
-              " * 0x1000616C/0x10006170, CLK_DIS/ISO off, RST_B, SRAM_PDN off, SRAM ack bit 12 -> 0x0000000D), bus protection\n"
-              " * released (infracfg 0x100012AC bits 19, 31), VENC_GCON 0x17000000 |= larb, venc, jpgenc, gals (1 = on), larb7\n"
-              " * outstanding limits 5/3/1/5 and ports 9-12 (Y, CbCr, Q table, bitstream) out of the M4U (physical addresses),\n",
-              " * MT6768 values (mt6768.dts, clk-mt6768.c, clk-mt6768-pg.c): venc_sel is topckgen CLK_CFG_7 bits 18:16\n"
-              " * (5 = syspll_d3, update bit 30); VEN MTCMOS on (SPM VEN_PWR_CON 0x10006304: PWR_ON, PWR_ON_2ND, status bit 9\n"
-              " * in 0x10006180/0x10006184, CLK_DIS/ISO off, RST_B, SRAM_PDN off, SRAM ack bit 12), bus protection released\n"
-              " * (infracfg 0x100012AC bit 31, then SMI common clamp 0x140023C8 bit 4), VENC_GCON 0x17000000 SET register\n"
-              " * bits 0, 4, 8 (larb, venc, jpgenc; 1 = clock on; MT6768 has no bit 28), larb4 0x17010000 not touched yet,\n")
-          rep("#define PA_LARB7        0x17010000ull\n",
-              "#define PA_SMI_COMMON   0x14002000ull\n")
-          rep("/* topckgen */\n"
-              "#define CLK_CFG_UPDATE          0x008\n"
-              "#define CLK_CFG_9               0x0d0   /* venc_sel [2:0], set +4 / clear +8 */\n"
-              "#define CLK_CFG_9_SET           0x0d4\n"
-              "#define CLK_CFG_9_CLR           0x0d8\n"
-              "#define VENC_SEL_MAINPLL_D3     6\n"
-              "#define VENC_SEL_UPDATE         (1u << 5)\n",
-              "/* topckgen (MT6768: clk-mt6768.c) */\n"
-              "#define CLK_CFG_UPDATE          0x004\n"
-              "#define CLK_CFG_7               0x0b0   /* venc_sel bits 18:16, set +4 / clear +8 */\n"
-              "#define CLK_CFG_7_SET           0x0b4\n"
-              "#define CLK_CFG_7_CLR           0x0b8\n"
-              "#define VENC_SEL_SHIFT          16\n"
-              "#define VENC_SEL_MASK           (7u << VENC_SEL_SHIFT)\n"
-              "#define VENC_SEL_SYSPLL_D3      5       /* 0 clk26m, 1 mmpll, 2 syspll1_d2, 3 syspll_d5, 4 syspll1_d4, 5 syspll_d3, 6 univpll_d3, 7 univpll1_d2 */\n"
-              "#define VENC_SEL_UPDATE         (1u << 30)\n")
-          rep("#define SPM_PWR_STATUS          0x16c\n"
-              "#define SPM_PWR_STATUS_2ND      0x170\n"
-              "#define SPM_VEN_PWR_CON         0x348\n",
-              "#define SPM_PWR_STATUS          0x180   /* MT6768 (MT6781: 0x16c) */\n"
-              "#define SPM_PWR_STATUS_2ND      0x184\n"
-              "#define SPM_VEN_PWR_CON         0x304   /* clk-mt6768-pg.c VEN_PWR_CON */\n")
-          rep("#define VEN_STATUS_BIT          (1u << 18)\n",
-              "#define VEN_STATUS_BIT          (1u << 9)       /* VEN_PWR_STA_MASK */\n")
-          rep("/* infracfg_ao bus protection */\n"
-              "#define INFRA_TOPAXI_PROTECTEN_CLR      0x2ac\n"
-              "#define INFRA_TOPAXI_PROTECTEN_STA1     0x250\n"
-              "#define VEN_PROT_STEP2          (1u << 19)\n"
-              "#define VEN_PROT_STEP1          (1u << 31)\n"
-              "/* VENC_GCON: 1 = clock on */\n"
-              "#define VENC_CG                 0x000\n"
-              "#define VENC_CG_ON              ((1u << 0) | (1u << 4) | (1u << 8) | (1u << 28))\n"
-              "/* larb7 */\n"
-              "#define LARB_OSTD(port)         (0x200 + 4 * (port))\n"
-              "#define LARB_PORT_CTRL(port)    (0x380 + 4 * (port))\n"
-              "#define LARB_PORT_MMU_BITS      0xff01u\n",
-              "/* MT6768 bus protection: step 1 in infracfg_ao (bit 31), step 2 = SMI common clamp (bit 4) */\n"
-              "#define INFRA_TOPAXI_PROTECTEN_1_CLR    0x2ac\n"
-              "#define VEN_PROT_STEP1          (1u << 31)\n"
-              "#define SMI_COMMON_SMI_CLAMP_CLR        0x3c8\n"
-              "#define VEN_PROT_STEP2          (1u << 4)\n"
-              "/* VENC_GCON (MT6768): SET register bits 0 larb, 4 venc, 8 jpgenc; 1 = clock on */\n"
-              "#define VENC_CG_CON             0x000\n"
-              "#define VENC_CG_SET             0x004\n"
-              "#define VENC_CG_ON              ((1u << 0) | (1u << 4) | (1u << 8))\n")
-          rep("\tIOMemoryMap *topck, *infra, *spm, *gcon, *larb, *jpg;\n",
-              "\tIOMemoryMap *topck, *infra, *spm, *gcon, *smi, *jpg;\n")
-          rep("/* VEN power domain, clocks, larb7 ports: once",
-              "/* VEN power domain, clocks, SMI clamp: once")
-          rep("\t/* the parent domain (DIS, bit 21) is on whenever the display is */\n"
-              "\tif (!(rd(j->spm, SPM_PWR_STATUS) & (1u << 21))) {\n",
-              "\t/* the parent domain (DIS, bit 5 in MT6768's SPM) is on whenever the display is */\n"
-              "\tif (!(rd(j->spm, SPM_PWR_STATUS) & (1u << 5))) {\n")
-          rep("\twr(j->topck, CLK_CFG_9_CLR, 0x7);\n"
-              "\twr(j->topck, CLK_CFG_9_SET, VENC_SEL_MAINPLL_D3);\n"
-              "\twr(j->topck, CLK_CFG_UPDATE, VENC_SEL_UPDATE);\n",
-              "\twr(j->topck, CLK_CFG_7_CLR, VENC_SEL_MASK);\n"
-              "\twr(j->topck, CLK_CFG_7_SET, VENC_SEL_SYSPLL_D3 << VENC_SEL_SHIFT);\n"
-              "\twr(j->topck, CLK_CFG_UPDATE, VENC_SEL_UPDATE);\n")
-          rep("\t\twr(j->infra, INFRA_TOPAXI_PROTECTEN_CLR, VEN_PROT_STEP2);\n"
-              "\t\twr(j->infra, INFRA_TOPAXI_PROTECTEN_CLR, VEN_PROT_STEP1);\n"
-              "\t}\n"
-              "\t/* only now is 0x170xxxxx on the bus */\n"
-              "\twr(j->gcon, VENC_CG, rd(j->gcon, VENC_CG) | VENC_CG_ON);\n"
-              "\tstatic const uint32_t ostd[4] = { 5, 3, 1, 5 };\n"
-              "\tfor (uint32_t p = 9; p <= 12; p++) {\n"
-              "\t\twr(j->larb, LARB_OSTD(p), ostd[p - 9]);\n"
-              "\t\twr(j->larb, LARB_PORT_CTRL(p), rd(j->larb, LARB_PORT_CTRL(p)) & ~LARB_PORT_MMU_BITS);\n"
-              "\t}\n",
-              "\t\twr(j->smi, SMI_COMMON_SMI_CLAMP_CLR, VEN_PROT_STEP2);\n"
-              "\t\twr(j->infra, INFRA_TOPAXI_PROTECTEN_1_CLR, VEN_PROT_STEP1);\n"
-              "\t}\n"
-              "\t/* only now is 0x170xxxxx on the bus. larb4 port writes are left to LK/Android for now. */\n"
-              "\twr(j->gcon, VENC_CG_SET, VENC_CG_ON);\n")
-          rep("rd(j->gcon, VENC_CG));", "rd(j->gcon, VENC_CG_CON));")
-          rep("\tj->gcon = mapRegs(PA_VENC_GCON, 0x1000);\n"
-              "\tj->larb = mapRegs(PA_LARB7, 0x1000);\n",
-              "\tj->gcon = mapRegs(PA_VENC_GCON, 0x1000);\n"
-              "\tj->smi = mapRegs(PA_SMI_COMMON, 0x1000);\n")
-          rep("j->gcon == NULL || j->larb == NULL || j->jpg == NULL",
-              "j->gcon == NULL || j->smi == NULL || j->jpg == NULL")
-          rep("\tOSSafeReleaseNULL(j->larb);\n", "\tOSSafeReleaseNULL(j->smi);\n")
-          p.write_text(s)
-          print("MTKJPEGHW.cpp: MT6768 JPEG clock, VEN power, bus protection")
+          rep("""    if spaced:
+                  phys_base, mem_size = SPACED_PHYS_BASE, SPACED_MEM_SIZE
+          """, """    if spaced:
+                  phys_base, mem_size = SPACED_PHYS_BASE, SPACED_MEM_SIZE
+              if merlinx:
+                  phys_base, mem_size = MERLINX_PHYS_BASE, MERLINX_MEM_SIZE
+          """)
 
-          # SCP (mt6781_scp.c): MT6768 scp_sel is CLK_CFG_0 bits [26:24], update bit 3
-          # (clk-mt6768.c: MUX_GATE_CLR_SET_UPD CLK_TOP_SCP_SEL, shift 24, width 3, update bit 3).
-          # MT6781 used bits [10:8] and update bit 1.
-          p = pathlib.Path("osfmk/arm64/mt6781_scp.c")
-          s = p.read_text()
-          rep("#define CLK_CFG_UPDATE  (TOPCKGEN + 0x004)      /* bit 1: scp_sel's new setting taken */\n",
-              "#define CLK_CFG_UPDATE  (TOPCKGEN + 0x004)      /* bit 3: scp_sel's new setting taken */\n")
-          rep("#define CLK_CFG_0       (TOPCKGEN + 0x040)      /* [10:8] scp_sel (0 = clk26m); bit 15 its power-down, never written */\n",
-              "#define CLK_CFG_0       (TOPCKGEN + 0x040)      /* [26:24] scp_sel (0 = clk26m); bit 15 its power-down, never written */\n")
-          rep("#define SCP_SEL         (7u << 8)\n",
-              "#define SCP_SEL         (7u << 24)\n")
-          rep("{ CLK_CFG_0_CLR, SCP_SEL }, { CLK_CFG_UPDATE, 1u << 1 },\n",
-              "{ CLK_CFG_0_CLR, SCP_SEL }, { CLK_CFG_UPDATE, 1u << 3 },\n")
-          rep("/* CLK_CFG_0: scp_sel's parent in [10:8], its power-down at bit 15 */\n",
-              "/* CLK_CFG_0: scp_sel's parent in [26:24], its power-down at bit 15 */\n")
-          rep("/* scp_sel on clk26m, as Android's kernel sets it before the start (clk-mux.c set_parent: CLR the field, UPDATE bit 1) */\n",
-              "/* scp_sel on clk26m, as Android's kernel sets it before the start (clk-mux.c set_parent: CLR the field, UPDATE bit 3) */\n")
-          rep("!scp_write(CLK_CFG_UPDATE, 1u << 1)",
-              "!scp_write(CLK_CFG_UPDATE, 1u << 3)", 1)
-          p.write_text(s)
-          print("mt6781_scp.c: MT6768 scp_sel bits")
-          EOF
-          grep -rn 'MAPPLE_MEDIATEK' . | wc -l
-      - name: Install KDK 26.5 (25F71)
-        run: |
-          curl -fL --retry 3 -o /tmp/KDK.dmg https://github.com/dortania/KdkSupportPkg/releases/download/25F71/Kernel_Debug_Kit_26.5_build_25F71.dmg
-          hdiutil attach /tmp/KDK.dmg
-          sudo installer -pkg '/Volumes/Kernel Debug Kit/KernelDebugKit.pkg' -target /
-          hdiutil detach '/Volumes/Kernel Debug Kit'
-          ls -la /Library/Developer/KDKs
-          # xnu-12377 MakeInc.def force-loads $(KDKROOT)/System/Library/KernelSupport/lib$(MACHINE).os.$(CONFIG).a.
-          # The Apple KDK has such a library only for Apple machines, not for MT6768/MT6781.
-          # Give the link an empty arm64 archive (only if the KDK has none).
-          echo 'static int mapple_kdksupport_pad;' | xcrun clang -x c -c -target arm64-apple-macos15.5 - -o /tmp/kdksupport_pad.o
-          KS=/Library/Developer/KDKs/KDK_26.5_25F71.kdk/System/Library/KernelSupport
-          sudo mkdir -p "$KS"
-          for m in MT6768 MT6781; do
-            for c in DEVELOPMENT RELEASE DEBUG KASAN; do
-              if [ ! -f "$KS/lib$m.os.$c.a" ]; then
-                sudo ar rcs "$KS/lib$m.os.$c.a" /tmp/kdksupport_pad.o
-              fi
-            done
-          done
-          ls -la "$KS" | grep -E 'MT6768|MT6781'
-      - name: Build kernel for merlinx on the 26 base
-        run: |
-          cd open-mapple
-          . build/envsetup.sh
-          lunch mapple_merlinx-userdebug
-          mka kernel XCODE15_DEVELOPER_DIR="$(xcode-select -p)"
+          rep("""    fb_h = FB_H
+              if spaced:
+                  fb, fb_size, fb_stride, ecid, fb_h = SPACED_FB, SPACED_FB_SIZE, SPACED_FB_STRIDE, SPACED_ECID, SPACED_FB_H
+          """, """    fb_h = FB_H
+              if spaced:
+                  fb, fb_size, fb_stride, ecid, fb_h = SPACED_FB, SPACED_FB_SIZE, SPACED_FB_STRIDE, SPACED_ECID, SPACED_FB_H
+              if merlinx:
+                  gicd, gicr, timebase = MAPPLE_GICD, MAPPLE_GICR, MAPPLE_TIMEBASE
+                  gicd_size, gicr_size, vtimer = MAPPLE_GICD_SIZE, MAPPLE_GICR_SIZE, MAPPLE_VTIMER_INTID
+                  fb, fb_size, fb_stride, ecid, fb_h = MERLINX_FB, MERLINX_FB_SIZE, MERLINX_FB_STRIDE, MERLINX_ECID, MERLINX_FB_H
+          """)
 
+          rep("('clock-frequency', u32((2050000000 if core >= 6 else 2000000000) if viva else (2304000000 if core >= 6 else 1804800000))),",
+              "('clock-frequency', u32((2000000000 if core >= 6 else 1700000000) if merlinx else (2050000000 if core >= 6 else 2000000000) if viva else (2304000000 if core >= 6 else 1804800000))),")
+
+          rep("spaced_devices(ph, phandle, gic_ph, ecid, audio, torch, camera, bluetooth, cam_buses) if spaced else mapple_devices(ph, phandle, gic_ph, ecid) if viva else []",
+              "merlinx_devices(ph, phandle, gic_ph, ecid, camera) if merlinx else spaced_devices(ph, phandle, gic_ph, ecid, audio, torch, camera, bluetooth, cam_buses) if spaced else mapple_devices(ph, phandle, gic_ph, ecid) if viva else []")
+
+          rep("    if product_props and spaced:\n        # The XS's identity, this phone's capabilities:",
+              "    if product_props and (spaced or merlinx):\n        # The XS's identity, this phone's capabilities:")
+
+          rep("    identity = [('serial-number', pad32('MAPPLE0000000000')), ('model-number', pad32('RMX3151')),\n                ('region-info', pad32('')), ('regulatory-model-number', pad32('RMX3151'))] if spaced else []",
+              "    identity = [('serial-number', pad32('MAPPLE0000000000')), ('model-number', pad32('M2003J15SG')),\n                ('region-info', pad32('')), ('regulatory-model-number', pad32('M2003J15SG'))] if merlinx else [('serial-number', pad32('MAPPLE0000000000')), ('model-number', pad32('RMX3151')),\n                ('region-info', pad32('')), ('regulatory-model-number', pad32('RMX3151'))] if spaced else []")
+
+          rep("([ufs] if (mapple_ufs if viva else not qemu) else [])",
+              "([ufs] if ((mapple_ufs if viva else not qemu) and not merlinx) else [])")
+
+          rep("spaced='--spaced' in sys.argv, audio='--audio' in sys.argv,",
+              "spaced='--spaced' in sys.argv, merlinx='--merlinx' in sys.argv, audio='--audio' in sys.argv,")
+
+          rep("\nif __name__ == '__main__':", M_DEVICES + "\nif __name__ == '__main__':")
+
+          p.write_text(s)
+          print("mkadt.py: merlinx added")
+          PYEOF_MKADT
+          python3 "$GITHUB_WORKSPACE/patch_mkadt_merlinx.py" open-mapple/build/mapple/tools
+          python3 open-mapple/build/mapple/tools/mkadt.py /tmp/merlinx.adt --merlinx
+          ls -l /tmp/merlinx.adt
       - name: Sync the Open Mapple loader and give it merlinx's values
         run: |
           cd open-mapple
@@ -1313,36 +521,26 @@ jobs:
               s = s.replace(old, new, 1)
           p.write_text(s)
           print("mtkloader/mtkdbg.h: merlinx framebuffer, OVL0, display mutex")
-
-          # mtkloader.c includes ../../shim/cmdarg.h, bootargs.h and bootrec.h, but mka.sh's step_loader
-          # copies only bootrec.h into obj/loader/shim/: the loader then stops on "cmdarg.h file not found".
-          # Copy every shim header there.
-          p = pathlib.Path("build/mapple/core/mka.sh")
-          s = p.read_text()
-          old = '\tcp "$TOP/mapple/loader/shim/bootrec.h" "$L/shim/"\t# the boot menu reads the boot-args record too'
-          assert old in s, "step_loader's bootrec.h copy not found"
-          p.write_text(s.replace(old, '\tcp "$TOP/mapple/loader/shim/"*.h "$L/shim/"\t# mtkloader reads cmdarg.h, bootargs.h, bootrec.h', 1))
-          print("mka.sh: step_loader copies every shim header")
           EOF
       - name: Install zig and lld (mapple-install is zig; the shim and mtkloader are linked with ld.lld)
         run: |
           brew install zig lld
           zig version
           ld.lld --version | head -1
-      - name: Give iOS 26 the 256-byte boot seed it asks for
+      - name: Install KDK 15.3 (24D60)
+        run: |
+          curl -fL --retry 3 -o /tmp/KDK.dmg https://github.com/dortania/KdkSupportPkg/releases/download/24D60/Kernel_Debug_Kit_15.3_build_24D60.dmg
+          hdiutil attach /tmp/KDK.dmg
+          sudo installer -pkg '/Volumes/Kernel Debug Kit/KernelDebugKit.pkg' -target /
+          hdiutil detach '/Volumes/Kernel Debug Kit'
+          ls -la /Library/Developer/KDKs
+      - name: Build kernel for merlinx on the 18.7 line
         run: |
           cd open-mapple
-          python3 - <<'EOF'
-          import pathlib
-
-          # xnu-12377 arm64 asks PE_get_random_seed for 4 * SHA512_DIGEST_LENGTH = 256 bytes.
-          p = pathlib.Path("build/mapple/tools/mkadt.py")
-          s = p.read_text()
-          old = "seed = seed if seed is not None else bytes(64)"
-          assert old in s
-          p.write_text(s.replace(old, "seed = seed if seed is not None else bytes(256)", 1))
-          print("mkadt.py: random-seed is 256 bytes")
-          EOF
+          . build/envsetup.sh
+          lunch mapple_merlinx-userdebug
+          echo "X15=$XCODE15_DEVELOPER_DIR X16=$XCODE16_DEVELOPER_DIR KDK=$KDKROOT"
+          mka kernel
       - name: Build the merlinx boot package (shim, loader, ADT, payload, boot image)
         run: |
           cd open-mapple
@@ -1361,7 +559,7 @@ jobs:
           echo "linker: $LLD"
           mka shim loader adt payload installer bootimage \
             ANDROID_BOOT="$GITHUB_WORKSPACE/stock/boot.img" \
-            XCODE15_DEVELOPER_DIR="$(xcode-select -p)" || {
+            XCODE15_DEVELOPER_DIR="$XCODE15_DEVELOPER_DIR" XCODE16_DEVELOPER_DIR="$XCODE16_DEVELOPER_DIR" || {
               echo "::error::the boot package build stopped at the last \"== <step>\" line above"
               ls -la out/target/product/merlinx || true
               exit 1
@@ -1373,7 +571,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: merlinx-ios26-boot-package
+          name: merlinx-ios18-boot-package
           path: |
             open-mapple/out/target/product/merlinx/boot.img
             open-mapple/out/target/product/merlinx/xnup.bin
@@ -1389,7 +587,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: merlinx-ios26-kernel-build
+          name: merlinx-ios18-kernel-build
           path: |
             open-mapple/out/target/product/merlinx/obj/kernel/build.log
             open-mapple/out/target/product/merlinx/kernel
