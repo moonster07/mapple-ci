@@ -11,24 +11,27 @@ on:
 
 jobs:
   kernel:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 240
     env:
-      XCODE15_DEVELOPER_DIR: /Applications/Xcode_15.4.app/Contents/Developer
-      XCODE16_DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
       KDKROOT: /Library/Developer/KDKs/KDK_15.3_24D60.kdk
     steps:
       - name: Get this repository (stock/boot.img, el1.py)
         uses: actions/checkout@v4
-      - name: Show runner tools and Xcodes
+      - name: Show runner tools and pick Xcode 16.2 (= the kernel compiler; no Xcode 15.4 needed here)
         run: |
           uname -a
           sw_vers
           df -h /
           sysctl -n hw.ncpu hw.memsize
           ls /Applications | grep -i xcode || true
-          ls -d "$XCODE15_DEVELOPER_DIR" "$XCODE16_DEVELOPER_DIR"
-          xcodebuild -version
+          X16=/Applications/Xcode_16.2.app/Contents/Developer
+          [ -x "$X16/usr/bin/xcrun" ] || X16=$(xcode-select -p)
+          echo "using Xcode: $X16"
+          DEVELOPER_DIR="$X16" xcodebuild -version
+          ls -l "$X16/Toolchains/XcodeDefault.xctoolchain/usr/bin/iig"
+          echo "XCODE16_DEVELOPER_DIR=$X16" >> "$GITHUB_ENV"
+          echo "XCODE15_DEVELOPER_DIR=$X16" >> "$GITHUB_ENV"
       - name: Install repo tool
         run: |
           mkdir -p "$HOME/bin"
@@ -46,6 +49,9 @@ jobs:
           git clone --depth 1 --branch ipados-18.7-xnu11215 https://github.com/open-mapple/xnu_kernel_mediatek_mt6781 kernel/mediatek/mt6768
           ls kernel/mediatek/mt6768
           git -C kernel/mapple log --oneline -1
+          # Phone apps (userland) are not built here: drop the Xcode 27.3 pin for them so mka does not ask for it.
+          sed -i '' '/^phone_xcode[[:space:]]/d' vendor/mapple/config/common.conf || true
+          grep -n 'phone_xcode' vendor/mapple/config/common.conf || echo 'phone_xcode pin removed'
       - name: Write the merlinx device files (device.conf, defconfig)
         run: |
           cd open-mapple
