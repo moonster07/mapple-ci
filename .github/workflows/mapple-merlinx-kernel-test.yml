@@ -438,8 +438,18 @@ jobs:
           rep("    identity = [('serial-number', pad32('MAPPLE0000000000')), ('model-number', pad32('RMX3151')),\n                ('region-info', pad32('')), ('regulatory-model-number', pad32('RMX3151'))] if spaced else []",
               "    identity = [('serial-number', pad32('MAPPLE0000000000')), ('model-number', pad32('M2003J15SG')),\n                ('region-info', pad32('')), ('regulatory-model-number', pad32('M2003J15SG'))] if merlinx else [('serial-number', pad32('MAPPLE0000000000')), ('model-number', pad32('RMX3151')),\n                ('region-info', pad32('')), ('regulatory-model-number', pad32('RMX3151'))] if spaced else []")
 
-          rep("([ufs] if (mapple_ufs if viva else not qemu) else [])",
-              "([ufs] if ((mapple_ufs if viva else not qemu) and not merlinx) else [])")
+          rep("""    ufs = node('mapple-ufs', [
+                  ph(),
+                  ('compatible', cstr('mediatek,mt8183-ufshci') if viva else cstr('qcom,ufshc')),
+                  ('reg', u64(MAPPLE_UFS, MAPPLE_UFS_SIZE) if viva else u64(UFS, UFS_SIZE)),
+              ])""",
+          """    # merlinx: MT6768 MSDC0 (eMMC) at 0x11230000, the controller LK loads boot.img from
+              # and leaves running (bsd/dev/mapple_ufs.c, eMMC hardware layer).
+              ufs = node('mapple-ufs', [
+                  ph(),
+                  ('compatible', cstr('mediatek,mt6768-mmc') if merlinx else cstr('mediatek,mt8183-ufshci') if viva else cstr('qcom,ufshc')),
+                  ('reg', u64(0x11230000, 0x1000) if merlinx else u64(MAPPLE_UFS, MAPPLE_UFS_SIZE) if viva else u64(UFS, UFS_SIZE)),
+              ])""")
 
           rep("spaced='--spaced' in sys.argv, audio='--audio' in sys.argv,",
               "spaced='--spaced' in sys.argv, merlinx='--merlinx' in sys.argv, audio='--audio' in sys.argv,")
@@ -452,6 +462,480 @@ jobs:
           python3 "$GITHUB_WORKSPACE/patch_mkadt_merlinx.py" open-mapple/build/mapple/tools
           python3 open-mapple/build/mapple/tools/mkadt.py /tmp/merlinx.adt --merlinx
           ls -l /tmp/merlinx.adt
+      - name: Give the root driver an eMMC (MSDC0) hardware layer for merlinx
+        run: |
+          cat > "$GITHUB_WORKSPACE/patch_ufs_emmc.py" <<'PYEOF_EMMC'
+          #!/usr/bin/env python3
+          """Give the 18.7 line's root driver (bsd/dev/mapple_ufs.c) an eMMC (MSDC0) hardware layer for merlinx.
+
+          The BSD layer (ufsroot0, GPT lookup, MAPPLEBR, console log) stays. Only the hardware
+          part changes: the MT6768 MSDC0 controller at 0x11230000 that LK left running after it
+          loaded boot.img. Reads are polled PIO (CMD17/CMD18 + CMD12), like the merlinx NativeEmmc
+          probe. Writes are refused for now.
+          """
+          import pathlib, sys
+
+          p = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "kernel/mapple/bsd/dev/mapple_ufs.c")
+          s = p.read_text()
+
+          if "MSDC_CFG" in s:
+              print("mapple_ufs.c: already patched for eMMC")
+              sys.exit(0)
+
+          def between(a, b, new):
+              global s
+              assert s.count(a) == 1, ("start not unique", a)
+              i = s.index(a)
+              j = s.index(b, i)
+              s = s[:i] + new + s[j:]
+
+          def rep(old, new):
+              global s
+              assert s.count(old) == 1, ("not found exactly once", old[:70], s.count(old))
+              s = s.replace(old, new, 1)
+
+          DEFS = r'''/* MT6768 MSDC0 (eMMC), the controller LK loaded boot.img from. */
+          #define MSDC_CFG        0x000
+          #define MSDC_PS         0x008
+          #define MSDC_INT        0x00c
+          #define MSDC_INTEN      0x010
+          #define MSDC_FIFOCS     0x014
+          #define MSDC_RXDATA     0x01c
+          #define SDC_CFG         0x030
+          #define SDC_CMD         0x034
+          #define SDC_ARG         0x038
+          #define SDC_STS         0x03c
+          #define SDC_RESP0       0x040
+          #define SDC_BLK_NUM     0x050
+          #define SDC_CSTS        0x058
+
+          #define MSDC_CFG_MODE        (1u << 0)
+          #define MSDC_CFG_PIO         (1u << 3)
+          #define MSDC_INT_CMDRDY      (1u << 8)
+          #define MSDC_INT_CMDTMO      (1u << 9)
+          #define MSDC_INT_CMDCRCERR   (1u << 10)
+          #define MSDC_INT_XFER_COMPL  (1u << 12)
+          #define MSDC_INT_DATTMO      (1u << 14)
+          #define MSDC_INT_DATCRCERR   (1u << 15)
+          #define MSDC_INT_ERROR       (MSDC_INT_CMDTMO | MSDC_INT_CMDCRCERR | MSDC_INT_DATTMO | MSDC_INT_DATCRCERR)
+          #define MSDC_FIFOCS_CLR      (1u << 31)
+          #define MSDC_FIFOCS_RX_MASK  0xff
+          #define SDC_CMD_RSP_TYPE_SHIFT 7
+          #define SDC_CMD_SINGLE_BLK   (1u << 11)
+          #define SDC_CMD_MULTIPLE_BLK (1u << 12)
+          #define SDC_CMD_STOP_CMD     (1u << 14)
+          #define SDC_CMD_BLK_SIZE_SHIFT 16
+          #define SDC_STS_BUSY         (1u << 0)
+          #define EMMC_SECTOR          512u
+          #define EMMC_SECTORS_4K      8u          /* 4 KiB device block = 8 eMMC sectors */
+          #define EMMC_MAX_SECTORS     512u        /* one command moves at most 256 KiB */
+          #define EMMC_MAX_POLLS       1000000u
+
+          '''
+          between("#define REG_CAP         0x00",
+                  "#define UFS_BLOCK       4096u", DEFS)
+
+          between("struct utrd {", "static struct {\n\tvm_offset_t regs;",
+                  '#define DMA_BOUNCE      0\n'
+                  '#define DMA_SIZE        BOUNCE_SIZE\n\n')
+
+          EMMC = r'''static inline void
+          emmc_pause(unsigned i)
+          {
+          	if ((i & 63u) == 0u) {
+          		delay(1);
+          	}
+          }
+
+          static bool
+          emmc_wait_cmd(uint32_t *status)
+          {
+          	for (unsigned i = 0; i < EMMC_MAX_POLLS; i++) {
+          		*status = ufs_rd(MSDC_INT);
+          		if (*status & (MSDC_INT_CMDRDY | MSDC_INT_ERROR)) {
+          			return true;
+          		}
+          		emmc_pause(i);
+          	}
+          	return false;
+          }
+
+          static bool
+          emmc_wait_not_busy(void)
+          {
+          	for (unsigned i = 0; i < EMMC_MAX_POLLS; i++) {
+          		if ((ufs_rd(SDC_STS) & (SDC_STS_BUSY | (SDC_STS_BUSY << 1))) == 0) {
+          			return true;
+          		}
+          		emmc_pause(i);
+          	}
+          	return false;
+          }
+
+          /* CMD12: end a multi-block transfer, clear the RX FIFO, wait until the card is not busy. */
+          static bool
+          emmc_stop(void)
+          {
+          	uint32_t status = 0;
+
+          	ufs_wr(MSDC_INTEN, 0);
+          	ufs_wr(MSDC_INT, 0xffffffffu);
+          	ufs_wr(SDC_ARG, 0);
+          	ufs_wr(SDC_CMD, 12u | (7u << SDC_CMD_RSP_TYPE_SHIFT) | SDC_CMD_STOP_CMD);
+          	bool ok = emmc_wait_cmd(&status) && !(status & MSDC_INT_ERROR);
+          	ufs_wr(MSDC_INT, status & (MSDC_INT_CMDRDY | MSDC_INT_ERROR));
+          	ufs_wr(MSDC_FIFOCS, MSDC_FIFOCS_CLR);
+          	return ok && emmc_wait_not_busy();
+          }
+
+          /*
+           * Polled PIO read of count 512-byte sectors at lba into out (CMD17 one sector, CMD18 + CMD12
+           * more), after Linux mtk-sd's msdc_pio_read() / the merlinx NativeEmmc probe.
+           */
+          static int
+          emmc_read_sectors(uint64_t lba, uint32_t sectors, uint8_t *out)
+          {
+          	uint32_t status = 0;
+          	uint32_t total;
+
+          	if (sectors == 0 || sectors > EMMC_MAX_SECTORS || lba + sectors - 1 > 0xffffffffULL) {
+          		return EINVAL;
+          	}
+          	total = sectors * EMMC_SECTOR;
+
+          	/* A stale FIFO or command status would be read as the new data. */
+          	ufs_wr(MSDC_INTEN, 0);
+          	ufs_wr(MSDC_INT, 0xffffffffu);
+          	ufs_wr(MSDC_FIFOCS, MSDC_FIFOCS_CLR);
+          	for (unsigned i = 0; i < 100000u && (ufs_rd(MSDC_FIFOCS) & MSDC_FIFOCS_CLR); i++) {
+          		emmc_pause(i);
+          	}
+          	uint32_t cfg = ufs_rd(MSDC_CFG);
+          	if ((cfg & (MSDC_CFG_MODE | MSDC_CFG_PIO)) != (MSDC_CFG_MODE | MSDC_CFG_PIO)) {
+          		ufs_wr(MSDC_CFG, cfg | MSDC_CFG_MODE | MSDC_CFG_PIO);
+          	}
+          	if (!emmc_wait_not_busy()) {
+          		printf("EMMC: busy before read at 0x%llx\n", lba);
+          		return EBUSY;
+          	}
+
+          	ufs_wr(SDC_BLK_NUM, sectors);
+          	ufs_wr(SDC_ARG, (uint32_t)lba);
+          	uint32_t cmd = sectors == 1 ? 17u : 18u;
+          	uint32_t xfer = sectors == 1 ? SDC_CMD_SINGLE_BLK : SDC_CMD_MULTIPLE_BLK;
+          	ufs_wr(SDC_CMD, cmd | (1u << SDC_CMD_RSP_TYPE_SHIFT) | xfer |
+          	    (EMMC_SECTOR << SDC_CMD_BLK_SIZE_SHIFT));
+
+          	__builtin_arm_dsb(0xf);
+          	if (!emmc_wait_cmd(&status)) {
+          		if (sectors > 1) {
+          			(void)emmc_stop();
+          		}
+          		printf("EMMC: CMD%u no response at sector 0x%llx\n", cmd, lba);
+          		return ETIMEDOUT;
+          	}
+          	if (status & MSDC_INT_ERROR) {
+          		ufs_wr(MSDC_INT, status & (MSDC_INT_CMDRDY | MSDC_INT_ERROR));
+          		if (sectors > 1) {
+          			(void)emmc_stop();
+          		}
+          		printf("EMMC: CMD%u error 0x%x at sector 0x%llx\n", cmd, status & MSDC_INT_ERROR, lba);
+          		return EIO;
+          	}
+          	ufs_wr(MSDC_INT, MSDC_INT_CMDRDY);
+          	uint32_t resp = ufs_rd(SDC_RESP0);
+          	if (resp & 0xfdf9a080u) {
+          		if (sectors > 1) {
+          			(void)emmc_stop();
+          		}
+          		printf("EMMC: CMD%u card status 0x%x at sector 0x%llx\n", cmd, resp, lba);
+          		return EIO;
+          	}
+
+          	uint32_t got = 0;
+          	unsigned idle = 0;
+          	while (got < total) {
+          		uint32_t avail = ufs_rd(MSDC_FIFOCS) & MSDC_FIFOCS_RX_MASK;
+          		if (avail >= 4) {
+          			do {
+          				while (avail >= 16 && got + 16 <= total) {
+          					uint32_t w0 = ufs_rd(MSDC_RXDATA), w1 = ufs_rd(MSDC_RXDATA);
+          					uint32_t w2 = ufs_rd(MSDC_RXDATA), w3 = ufs_rd(MSDC_RXDATA);
+          					memcpy(out + got, &w0, 4);
+          					memcpy(out + got + 4, &w1, 4);
+          					memcpy(out + got + 8, &w2, 4);
+          					memcpy(out + got + 12, &w3, 4);
+          					got += 16;
+          					avail -= 16;
+          				}
+          				while (avail >= 4 && got + 4 <= total) {
+          					uint32_t w = ufs_rd(MSDC_RXDATA);
+          					memcpy(out + got, &w, 4);
+          					got += 4;
+          					avail -= 4;
+          				}
+          				if (got >= total) {
+          					break;
+          				}
+          				avail = ufs_rd(MSDC_FIFOCS) & MSDC_FIFOCS_RX_MASK;
+          			} while (avail >= 4);
+          			idle = 0;
+          			continue;
+          		}
+          		status = ufs_rd(MSDC_INT);
+          		if (status & MSDC_INT_ERROR) {
+          			ufs_wr(MSDC_INT, status & (MSDC_INT_XFER_COMPL | MSDC_INT_ERROR));
+          			if (sectors > 1) {
+          				(void)emmc_stop();
+          			}
+          			printf("EMMC: data error 0x%x at sector 0x%llx (%u of %u bytes)\n",
+          			    status & MSDC_INT_ERROR, lba, got, total);
+          			return EIO;
+          		}
+          		if (++idle > EMMC_MAX_POLLS) {
+          			if (sectors > 1) {
+          				(void)emmc_stop();
+          			}
+          			printf("EMMC: timeout at sector 0x%llx (%u of %u bytes)\n", lba, got, total);
+          			return ETIMEDOUT;
+          		}
+          		emmc_pause(idle);
+          	}
+
+          	bool completed = false;
+          	for (unsigned i = 0; i < EMMC_MAX_POLLS; i++) {
+          		status = ufs_rd(MSDC_INT);
+          		if (status & MSDC_INT_ERROR) {
+          			ufs_wr(MSDC_INT, status & (MSDC_INT_XFER_COMPL | MSDC_INT_ERROR));
+          			if (sectors > 1) {
+          				(void)emmc_stop();
+          			}
+          			printf("EMMC: end-of-transfer error 0x%x at sector 0x%llx\n",
+          			    status & MSDC_INT_ERROR, lba);
+          			return EIO;
+          		}
+          		if (status & MSDC_INT_XFER_COMPL) {
+          			ufs_wr(MSDC_INT, MSDC_INT_XFER_COMPL);
+          			completed = true;
+          			break;
+          		}
+          		emmc_pause(i);
+          	}
+          	if (!completed) {
+          		if (sectors > 1) {
+          			(void)emmc_stop();
+          		}
+          		printf("EMMC: no transfer-complete at sector 0x%llx\n", lba);
+          		return ETIMEDOUT;
+          	}
+          	if (sectors > 1 && !emmc_stop()) {
+          		printf("EMMC: CMD12 failed after sector 0x%llx\n", lba);
+          		return EIO;
+          	}
+          	return 0;
+          }
+
+          /* Read count 4 KiB device blocks at block lba into the bounce buffer. */
+          static int
+          ufs_read_blocks(uint64_t lba, uint32_t count)
+          {
+          	uint8_t *out = (uint8_t *)(su.dma + DMA_BOUNCE);
+
+          	if (count == 0 || count > BOUNCE_SIZE / UFS_BLOCK || lba > (0xffffffffULL / EMMC_SECTORS_4K)) {
+          		return EINVAL;
+          	}
+          	uint64_t sec = lba * EMMC_SECTORS_4K;
+          	uint32_t left = count * EMMC_SECTORS_4K;
+          	while (left) {
+          		uint32_t n = MIN(left, EMMC_MAX_SECTORS);
+          		int error = emmc_read_sectors(sec, n, out);
+          		if (error) {
+          			printf("EMMC: read of %u sectors at 0x%llx failed (%d)\n", n, sec, error);
+          			return error;
+          		}
+          		sec += n;
+          		left -= n;
+          		out += n * EMMC_SECTOR;
+          	}
+          	return 0;
+          }
+
+          /* Writes are not supported yet: the root stays read-only. */
+          static int
+          ufs_write_blocks(uint64_t lba, uint32_t count)
+          {
+          	printf("EMMC: write refused (read-only): %u blocks at 0x%llx\n", count, lba);
+          	return EROFS;
+          }
+
+          static int
+          ufs_sync_cache(void)
+          {
+          	return 0;
+          }
+
+          '''
+          between("static void\ndma_sync(uint32_t off, uint32_t len)",
+                  "static int\nufs_lookup_partition(const char *want", EMMC)
+
+          GPT = r'''/*
+           * GPT partition by name on the eMMC (512-byte sectors): header at sector 1 (offset 512
+           * of 4 KiB block 0), entries at the header's entry_lba (usually sector 2, not 4 KiB
+           * aligned). Partition bounds are converted to 4 KiB device blocks.
+           */
+          static int
+          ufs_lookup_partition(const char *want, uint64_t *firstp, uint64_t *nblocksp)
+          {
+          	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
+          	int error;
+
+          	error = ufs_read_blocks(0, 1);
+          	if (error) {
+          		return error;
+          	}
+          	const uint8_t *hdr = b + 512;
+          	if (memcmp(hdr, "EFI PART", 8) != 0) {
+          		printf("EMMC: no GPT header at sector 1 (0x%02x%02x%02x%02x)\n",
+          		    hdr[0], hdr[1], hdr[2], hdr[3]);
+          		return ENXIO;
+          	}
+          	uint64_t entry_lba;
+          	uint32_t nent, esz;
+          	memcpy(&entry_lba, hdr + 72, 8);
+          	memcpy(&nent, hdr + 80, 4);
+          	memcpy(&esz, hdr + 84, 4);
+          	if (esz != 128 || nent == 0) {
+          		printf("EMMC: unsupported GPT entries %u x %u\n", nent, esz);
+          		return ENXIO;
+          	}
+          	uint64_t bytes = entry_lba * EMMC_SECTOR;
+          	uint32_t in = (uint32_t)(bytes % UFS_BLOCK);
+          	uint64_t span = (uint64_t)nent * esz;
+          	if (in + span > BOUNCE_SIZE) {
+          		printf("EMMC: GPT entries too big (%u)\n", nent);
+          		return ENXIO;
+          	}
+          	error = ufs_read_blocks(bytes / UFS_BLOCK, (uint32_t)((in + span + UFS_BLOCK - 1) / UFS_BLOCK));
+          	if (error) {
+          		return error;
+          	}
+          	for (uint32_t i = 0; i < nent; i++) {
+          		const uint8_t *e = b + in + (uint64_t)i * esz;
+          		char name[37];
+          		unsigned c;
+          		for (c = 0; c < 36; c++) {
+          			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
+          			if (ch == 0 || ch > 0x7f) {
+          				break;
+          			}
+          			name[c] = (char)ch;
+          		}
+          		name[c] = 0;
+          		if (strcmp(name, want) != 0) {
+          			continue;
+          		}
+          		uint64_t first, last;
+          		memcpy(&first, e + 32, 8);
+          		memcpy(&last, e + 40, 8);
+          		if (last < first) {
+          			return ENXIO;
+          		}
+          		*firstp = first / EMMC_SECTORS_4K;
+          		*nblocksp = (last / EMMC_SECTORS_4K) - (first / EMMC_SECTORS_4K) + 1;
+          		return 0;
+          	}
+          	printf("EMMC: no GPT partition named \"%s\" (of %u entries)\n", want, nent);
+          	return ENOENT;
+          }
+
+          '''
+          between("static int\nufs_lookup_partition(const char *want",
+                  "static int\nufs_find_partition(const char *want", GPT)
+
+          TAKE = r'''static int
+          ufs_take_over_host(void)
+          {
+          	uint32_t cfg = ufs_rd(MSDC_CFG);
+
+          	printf("EMMC: MSDC0 cfg 0x%x ps 0x%x int 0x%x fifo 0x%x sdccfg 0x%x sts 0x%x csts 0x%x\n",
+          	    cfg, ufs_rd(MSDC_PS), ufs_rd(MSDC_INT), ufs_rd(MSDC_FIFOCS),
+          	    ufs_rd(SDC_CFG), ufs_rd(SDC_STS), ufs_rd(SDC_CSTS));
+          	if (!(cfg & MSDC_CFG_MODE)) {
+          		printf("EMMC: MSDC0 not in SD/eMMC mode (cfg 0x%x)\n", cfg);
+          		return ENXIO;
+          	}
+          	/* Polled PIO reads, with the bus width and clock the loader set. No reset. */
+          	ufs_wr(MSDC_INTEN, 0);
+          	ufs_wr(MSDC_CFG, cfg | MSDC_CFG_MODE | MSDC_CFG_PIO);
+          	return 0;
+          }
+
+          '''
+          between("static int\nufs_take_over_host(void)", "static int\nmapple_ufs_open(", TAKE)
+
+          rep('''	/* A host without 64-bit addressing gets DMA memory below 4 GiB. */
+          	ppnum_t max_pnum = (ufs_rd(REG_CAP) & CAP_64AS) ? 0 : (ppnum_t)(atop_64(1ULL << 32) - 1);
+          	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, max_pnum, 0,''',
+              '''	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,''')
+
+          rep('''	su.secsize = DEV_BSIZE;
+          	uint32_t lun_arg = UINT32_MAX;
+          	PE_parse_boot_argn_alias("mp_ufslun", "ufslun", &lun_arg, sizeof(lun_arg));
+          	uint32_t lun_first = lun_arg < 8 ? lun_arg : 0, lun_last = lun_arg < 8 ? lun_arg : 7;
+
+          	lck_mtx_lock(&mapple_ufs_lock);
+          	printf("UFS: host cap 0x%x, DMA at 0x%llx\\n", ufs_rd(REG_CAP), su.dma_pa);
+          	error = ufs_take_over_host();
+          	for (uint32_t lun = lun_first; !error && lun <= lun_last; lun++) {
+          		static const uint8_t tur[6] = { 0x00 };
+          		su.lun = (uint8_t)lun;
+          		/* The first command after the bootloader may report a unit attention. */
+          		int lun_error = 0;
+          		for (int i = 0; i < 3 && (lun_error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
+          		}
+          		if (!lun_error) {
+          			lun_error = ufs_find_partition(want);
+          		}
+          		printf("UFS: LUN %u: %s (%d)\\n", lun, lun_error ? "no" : "found", lun_error);
+          		if (!lun_error) {
+          			break;
+          		}
+          		if (lun == lun_last) {
+          			error = ENXIO;
+          		}
+          	}
+          	lck_mtx_unlock(&mapple_ufs_lock);''',
+              '''	su.secsize = DEV_BSIZE;
+
+          	lck_mtx_lock(&mapple_ufs_lock);
+          	printf("EMMC: MSDC0, buffer at 0x%llx\\n", su.dma_pa);
+          	error = ufs_take_over_host();
+          	if (!error) {
+          		su.lun = 0;
+          		error = ufs_find_partition(want);
+          		printf("EMMC: GPT partition \\"%s\\": %s (%d)\\n", want, error ? "no" : "found", error);
+          		if (error) {
+          			error = ENXIO;
+          		}
+          	}
+          	lck_mtx_unlock(&mapple_ufs_lock);''')
+
+          rep('''	/* Only now, with the partition bounds known, can writes be allowed. */
+          	su.writable = (rw != 0);''',
+              '''	/* Only now, with the partition bounds known, can writes be allowed. The eMMC driver is read-only for now. */
+          	if (rw != 0) {
+          		printf("EMMC: writes are not supported yet, root stays read-only\\n");
+          	}
+          	su.writable = false;''')
+
+          for gone in ("REG_CAP", "REG_HCS", "REG_UTRL", "utrd", "ucd", "ufs_scsi"):
+              assert gone not in s, ("leftover UFS symbol: " + gone)
+
+          p.write_text(s)
+          print("mapple_ufs.c: eMMC (MSDC0) hardware layer, read-only")
+          PYEOF_EMMC
+          python3 "$GITHUB_WORKSPACE/patch_ufs_emmc.py" open-mapple/kernel/mapple/bsd/dev/mapple_ufs.c
+          grep -n 'MSDC_CFG\|EMMC: ' open-mapple/kernel/mapple/bsd/dev/mapple_ufs.c | head -20
       - name: Sync the Open Mapple loader and give it merlinx's values
         run: |
           cd open-mapple
