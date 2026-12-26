@@ -138,6 +138,13 @@ jobs:
 
           #define HAS_GIC_V3                1
 
+          /* apple_arm64_cpu.h reads the core type from these; the cores are all one type */
+          #define MPIDR_CORETYPE_SHIFT      (16)
+          #define MPIDR_CORETYPE_WIDTH      (3)
+          #define MPIDR_CORETYPE_MASK       ((1ULL << MPIDR_CORETYPE_WIDTH) - 1)
+          #define MPIDR_CORETYPE_ACC_E      (0ULL)
+          #define MPIDR_CORETYPE_ACC_P      (1ULL)
+
           #ifndef ASSEMBLER
           #define PLATFORM_PANIC_LOG_DISABLED
           #endif /* ! ASSEMBLER */
@@ -190,7 +197,7 @@ jobs:
               "MAPPLE_MACHINE_CONFIGS += MT6768\n"
               "MACHINE_FLAGS_ARM64_MT6768 = -DARM64_BOARD_CONFIG_MT6768 -DMAPPLE_MEDIATEK=1 -march=armv8.2-a+crypto \\\n"
               "\t-DMAPPLE_PLATFORM=1 -DMAPPLE_UFS_ROOT=1 -DMAPPLE_REPEAT_TLBI=1 -DMAPPLE_FAST_CPUS=1 -DMAPPLE_MEM_HOLES=1 \\\n"
-              "\t-DMERLINX_EARLY_CONSOLE=1\n"
+              "\t-DMERLINX_EARLY_CONSOLE=1 -DMT6781_CPUFREQ_SIGNALS=2\n"
               "MAPPLE_BOARD_HEADERS += MT6768.h\n"
               "MAPPLE_NO_VM_UBSAN_VERIFIER = 1\n")
           print("MakeInc.boards: MT6768")
