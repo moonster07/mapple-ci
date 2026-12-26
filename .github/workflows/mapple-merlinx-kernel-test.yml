@@ -97,7 +97,8 @@ jobs:
           MP = ROOT / "kernel/mapple"
           assert MT.is_dir(), "no kernel/mediatek/mt6768 (the copy of mt6781)"
 
-          MT6768_H = r""" * Board config for the Xiaomi Redmi Note 9 ("merlinx", MediaTek MT6768 / Helio G85):
+          MT6768_H = r"""/*
+           * Board config for the Xiaomi Redmi Note 9 ("merlinx", MediaTek MT6768 / Helio G85):
            * 2x Cortex-A75 + 6x Cortex-A55, ARMv8.2, no PAC.
            *
            * Generic ARM like BCM2837 (no APPLE_ARM64_ARCH_FAMILY: none of Apple's
@@ -546,7 +547,12 @@ jobs:
           . build/envsetup.sh
           lunch mapple_merlinx-userdebug
           echo "X15=$XCODE15_DEVELOPER_DIR X16=$XCODE16_DEVELOPER_DIR KDK=$KDKROOT"
-          mka kernel
+          mka kernel || {
+            echo "===== mka kernel FAILED; last 120 lines of build.log ====="
+            tail -n 120 open-mapple/out/target/product/merlinx/obj/kernel/build.log
+            echo "===== end of build.log tail ====="
+            exit 1
+          }
       - name: Build the merlinx boot package (shim, loader, ADT, payload, boot image)
         run: |
           cd open-mapple
