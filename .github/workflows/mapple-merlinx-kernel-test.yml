@@ -65,7 +65,7 @@ jobs:
           	defconfig	merlinx_defconfig
           	maintainer	moonster07
           	# mp_cpufreq/mp_therm/mp_gpu off for the first tests: the copied MT6781 layer has MT6781 values there.
-          	cmdline	mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3
+          	cmdline	mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3
           	adt	--merlinx
           	loader	-DXNU_SHIM=1 -DMENU_DEFAULT_XNU=1
           	payload_max	0x3fe0000
@@ -221,7 +221,7 @@ jobs:
 
           /* What this phone ships with; anything on the boot line overrides it (pexpert/gen/bootargs.c). */
           #define MAPPLE_BOARD_BOOT_ARGS \
-          	"mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3"
+          	"mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3"
 
           #endif  /* ARM64_BOARD_CONFIG_MT6768 */
           """)
