@@ -1,0 +1,124 @@
+# Build the Open Mapple root image for the Xiaomi Redmi Note 9 (merlinx): the iPadOS 18.7.10 root
+# as an HFS+ volume of 16 GB, packed as an Android sparse image for `fastboot flash userdata root.img`.
+# Run it with "Run workflow" in the Actions tab. No kernel, Xcode or KDK is used here.
+# The boot.img from the kernel workflow is separate: flash it too (fastboot flash boot boot.img).
+name: mapple-merlinx-root-image
+
+on:
+  workflow_dispatch:
+
+jobs:
+  root:
+    runs-on: macos-15
+    timeout-minutes: 240
+    steps:
+      - name: Free disk space and pick Xcode 16.2 (mka asks for it at start; nothing here builds with it)
+        run: |
+          df -h /
+          X16=/Applications/Xcode_16.2.app/Contents/Developer
+          [ -x "$X16/usr/bin/xcrun" ] || X16=$(xcode-select -p)
+          XAPP=$(dirname "$(dirname "$X16")")
+          echo "keeping Xcode for mka: $XAPP"
+          echo "XCODE16_DEVELOPER_DIR=$X16" >> "$GITHUB_ENV"
+          echo "XCODE15_DEVELOPER_DIR=$X16" >> "$GITHUB_ENV"
+          # The root build needs about 35 GB: the 7.9 GB IPSW, the decrypted images and the 16 GB image.
+          # So the other Xcode apps and the simulator runtimes go.
+          for a in /Applications/Xcode*.app; do
+            [ "$a" = "$XAPP" ] || sudo rm -rf "$a"
+          done
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* /Library/Developer/CoreSimulator/Images/* 2>/dev/null || true
+          sudo rm -rf "$HOME/Library/Developer/Xcode/DerivedData" "$HOME/Library/Developer/CoreSimulator" 2>/dev/null || true
+          df -h /
+          sw_vers
+          uname -m
+          python3 --version
+          hdiutil help >/dev/null && echo "hdiutil ok"
+      - name: Install tools (repo, ipsw, GNU rsync)
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo > "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.email "ci@example.com"
+          git config --global user.name "ci"
+          # blacktop's ipsw decrypts the AEA images and fetches the key from Apple (plain download, no brew tap)
+          arch=$(uname -m)
+          case "$arch" in arm64) ipsw_arch=arm64 ;; *) ipsw_arch=x86_64 ;; esac
+          curl -fL --retry 3 -o /tmp/ipsw.tgz "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_${ipsw_arch}.tar.gz"
+          tar xzf /tmp/ipsw.tgz -C /tmp ipsw
+          install -m 0755 /tmp/ipsw "$HOME/bin/ipsw"
+          "$HOME/bin/ipsw" version
+          # mkiosroot-macos.sh copies files with GNU rsync (it reads through macOS's APFS driver and keeps no BSD flags/xattrs)
+          brew install rsync
+          /opt/homebrew/bin/rsync --version | head -1
+      - name: Sync Open Mapple's iPadOS 18.7 line (build tools and vendor config only)
+        run: |
+          mkdir open-mapple && cd open-mapple
+          repo init -u https://github.com/open-mapple/manifest -b ipados-18.7-xnu11215 --depth=1 --no-clone-bundle
+          repo sync -c --no-tags -j4 build/mapple vendor/mapple
+          ls -la build/mapple/tools
+          grep -n 'root_ipsw' vendor/mapple/config/common.conf
+          # Phone apps are not built here: drop the Xcode 27.3 pin so mka does not ask for it.
+          sed -i '' '/^phone_xcode[[:space:]]/d' vendor/mapple/config/common.conf || true
+          grep -n 'phone_xcode' vendor/mapple/config/common.conf || echo 'phone_xcode pin removed'
+      - name: Write the merlinx device.conf
+        run: |
+          cd open-mapple
+          mkdir -p device/xiaomi/merlinx
+          cat > device/xiaomi/merlinx/device.conf <<'EOF_MERLINX_CONF'
+          device merlinx
+          	title	Redmi Note 9 (merlinx)
+          	vendor	xiaomi
+          	soc	mt6768
+          	defconfig	merlinx_defconfig
+          	maintainer	moonster07
+          	cmdline	mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3
+          	adt	--merlinx
+          	loader	-DXNU_SHIM=1 -DMENU_DEFAULT_XNU=1
+          	payload_max	0x3fe0000
+          	root_size	16g
+          	light_ui	1
+          EOF_MERLINX_CONF
+          cat -et device/xiaomi/merlinx/device.conf | head -4
+      - name: Download and decrypt the root images (iPadOS 18.7.10 IPSW, 7.9 GB, plus the keyboard-layout image)
+        run: |
+          cd open-mapple
+          . build/envsetup.sh
+          lunch mapple_merlinx-userdebug
+          mka rootdmg
+          df -h /
+          ls -la out/dl out/target/product/merlinx/obj/rootdmg
+      - name: Create the 16 GB HFS+ root image with mkiosroot-macos.sh (sudo; owners kept)
+        run: |
+          cd open-mapple
+          OUTD=$PWD/out/target/product/merlinx
+          R=$OUTD/obj/rootdmg
+          read -r o sy a < "$R/images"
+          ipsw=$(ls "$PWD"/out/dl/root_ipsw-*.ipsw | head -1)
+          echo "OS=$o SystemOS=$sy AppOS=$a IPSW=$ipsw"
+          sudo OS_DMG="$R/$o" SYS_DMG="$R/$sy" APP_DMG="$R/$a" \
+            bash "$PWD/build/mapple/tools/mkiosroot-macos.sh" "$ipsw" "$OUTD/system.img" 16g merlinx "$OUTD/root"
+          ls -lh "$OUTD/system.img"
+          df -h /
+      - name: Make the sparse fastboot image (root.img + root.ranges) and free the big files
+        run: |
+          cd open-mapple
+          # the IPSW and the decrypted images are not needed again after system.img exists
+          rm -f out/dl/root_ipsw-*.ipsw
+          rm -rf out/target/product/merlinx/obj/rootdmg
+          df -h /
+          . build/envsetup.sh
+          lunch mapple_merlinx-userdebug
+          mka rootsparse
+          ls -lh out/target/product/merlinx/root.img out/target/product/merlinx/root.ranges
+          head -2 out/target/product/merlinx/root.ranges
+      - name: Upload the root image
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: merlinx-ios18-root-image
+          path: |
+            open-mapple/out/target/product/merlinx/root.img
+            open-mapple/out/target/product/merlinx/root.ranges
+          compression-level: 6
+          if-no-files-found: warn
