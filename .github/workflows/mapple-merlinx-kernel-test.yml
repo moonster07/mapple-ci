@@ -1,7 +1,7 @@
 # Kernel build test of the iPadOS 18.7.10 line (xnu-11215) for the Xiaomi Redmi Note 9 (merlinx, MT6768).
 # Base: Open Mapple's ipados-18.7-xnu11215 branch (Crystal, the realme 8i's line).
 # This builds the kernel + boot package for MERLINX: MT6768 machine config, the merlinx ADT (mkadt --merlinx),
-# MT6768 = the MT6781 layer at first (mt_cpufreq, mp_therm, mp_gpu off for these tests).
+# MT6768 = the MT6781 layer at first (mp_cpufreq, mp_therm still MT6781 values; mp_gpu=2 with the MT6768 GPU patch).
 # Nothing has run on a merlinx phone with this line yet.
 name: mapple-merlinx-ios18-kernel-test
 
@@ -64,8 +64,8 @@ jobs:
           	soc	mt6768
           	defconfig	merlinx_defconfig
           	maintainer	moonster07
-          	# mp_cpufreq/mp_therm/mp_gpu off for the first tests: the copied MT6781 layer has MT6781 values there.
-          	cmdline	mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 mp_ufsrw=1 mp_rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 mp_dataprotect=1 mp_sbx_sentinel=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3
+          	# mp_gpu=2: power the Mali-G52 on at boot and publish it (MappleGPU.cpp adapted to MT6768); mp_cpufreq/mp_therm still have MT6781 values.
+          	cmdline	mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 mp_ufsrw=1 mp_rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 mp_dataprotect=1 mp_sbx_sentinel=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=2 mp_usblink=3
           	adt	--merlinx
           	loader	-DXNU_SHIM=1 -DMENU_DEFAULT_XNU=1
           	payload_max	0x3fe0000
@@ -222,7 +222,7 @@ jobs:
 
           /* What this phone ships with; anything on the boot line overrides it (pexpert/gen/bootargs.c). */
           #define MAPPLE_BOARD_BOOT_ARGS \
-          	"mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 mp_ufsrw=1 mp_rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 mp_dataprotect=1 mp_sbx_sentinel=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3"
+          	"mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 mp_ufsrw=1 mp_rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 mp_dataprotect=1 mp_sbx_sentinel=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=2 mp_usblink=3"
 
           #endif  /* ARM64_BOARD_CONFIG_MT6768 */
           """)
@@ -279,6 +279,399 @@ jobs:
           print("mt6768 layer: files added to the git index")
           EOF
           grep -rn 'MAPPLE_MEDIATEK' kernel/mediatek/mt6768/makedefs/MakeInc.boards
+      - name: Give the Mali GPU driver MT6768's register values (Mali-G52 MC2)
+        run: |
+          cat > "$GITHUB_WORKSPACE/patch_gpu_mt6768.py" <<'PYEOF_GPU'
+          #!/usr/bin/env python3
+          """Adapt Open Mapple's 18.7-line Mali GPU driver (MT6781 Mali-G57 MC2) to merlinx's MT6768 Mali-G52 MC2.
+
+          Values: MT6768 clk-mt6768.c / clk-mt6768-pg.c / clk-mt6768.c topckgen, apmixed 0x1000c000,
+          MT6358 (MT6358PMIC.h) GPU rails, and the same sequences the ios-26 merlinx port used (mtk_gpu_probe.c).
+          Idempotent: exits when the file is already adapted.
+          """
+          import pathlib, sys
+
+          p = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else
+                           "open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MappleGPU.cpp")
+          s = p.read_text()
+
+          MARK = "MT6768: Mali-G52 MC2 driver"
+          if MARK in s:
+              print("MappleGPU.cpp: already adapted for MT6768")
+              sys.exit(0)
+
+
+          def rep(old, new, n=1):
+              global s
+              assert s.count(old) == n, ("not found exactly %d times: " % n + old[:70], s.count(old))
+              s = s.replace(old, new, n)
+
+
+          # Header comment
+          rep(" * MT6781: Mali-G57 MC2 driver (see MappleGPU.h).\n",
+              " * MT6768: Mali-G52 MC2 driver (see MappleGPU.h), adapted from the MT6781 Mali-G57 MC2 driver.\n")
+
+          # SPM: MT6768 offsets and its four MFG power domains
+          rep("""/* SPM 0x10006000 */
+          #define SPM_POWERON_CONFIG_EN   0x000
+          #define SPM_PROJECT_KEY         0x0b160001u
+          #define SPM_PWR_STATUS          0x16c
+          #define SPM_PWR_STATUS_2ND      0x170
+          #define SPM_MFG_PWR_CON(n)      (0x308 + 4 * (n))
+          #define PWR_RST_B               (1u << 0)
+          #define PWR_ISO                 (1u << 1)
+          #define PWR_ON                  (1u << 2)
+          #define PWR_ON_2ND              (1u << 3)
+          #define PWR_CLK_DIS             (1u << 4)
+          #define PWR_SRAM_PDN            (1u << 8)
+          #define PWR_SRAM_PDN_ACK        (1u << 12)
+          #define MFG_STATUS_BIT(n)       (1u << (2 + (n)))
+          """, """/* SPM 0x10006000 (MT6768 offsets, clk-mt6768-pg.c) */
+          #define SPM_POWERON_CONFIG_EN   0x000
+          #define SPM_PROJECT_KEY         0x0b160001u
+          #define SPM_PWR_STATUS          0x180   /* MT6781: 0x16c */
+          #define SPM_PWR_STATUS_2ND      0x184   /* MT6781: 0x170 */
+          #define PWR_RST_B               (1u << 0)
+          #define PWR_ISO                 (1u << 1)
+          #define PWR_ON                  (1u << 2)
+          #define PWR_ON_2ND              (1u << 3)
+          #define PWR_CLK_DIS             (1u << 4)
+          #define PWR_SRAM_PDN            (1u << 8)
+          #define PWR_SRAM_PDN_ACK        (1u << 12)
+          /* MT6768 MFG domains in power-up order (clk-mt6768-pg.c): MFG_ASYNC, MFG, MFG_CORE0, MFG_CORE1.
+           * SPM PWR_CON offset, status bit in PWR_STATUS / PWR_STATUS_2ND, SRAM power-down bit. */
+          static const struct { uint32_t con, bit; bool sram; } gMfgDom[4] = {
+          \t{ 0x334, 1u << 14, false },\t/* MFG_ASYNC_PWR_CON */
+          \t{ 0x338, 1u << 11, true },\t/* MFG_PWR_CON */
+          \t{ 0x34c, 1u << 12, true },\t/* MFG_CORE0_PWR_CON */
+          \t{ 0x310, 1u << 13, true },\t/* MFG_CORE1_PWR_CON */
+          };
+          """)
+
+          # topckgen mfg_sel (CLK_CFG_1) and MFGPLL (apmixed 0x248/0x24c/0x254)
+          rep("""/* topckgen 0x10000000, apmixed 0x1000c000 */
+          #define CK_CFG_UPDATE           0x004
+          #define CK_CFG_UPDATE_MFG       (1u << 2)
+          #define CK_CFG_0                0x040
+          #define CK_CFG_0_SET            0x044
+          #define CK_CFG_0_CLR            0x048
+          #define CK_MFG_SEL_SHIFT        16
+          #define CK_MFG_SEL_MASK         (3u << 16)
+          #define CK_MFG_PDN              (1u << 23)
+          #define CK_MFG_MFGPLL           1u
+          #define CK_MFG_MAINPLL_D5       3u
+          #define PLL_MFG_CON0            0x250   /* bit 0 EN */
+          #define PLL_MFG_CON1            0x254
+          #define PLL_MFG_PWR_CON0        0x25c   /* bit 0 PWR_ON, bit 1 ISO */
+          """, """/* topckgen 0x10000000, apmixed 0x1000c000 (MT6768: mfg_sel in CLK_CFG_1 [1:0], update bit 4;
+           * parents 0 clk26m, 1 mfgpll, 2 syspll_d3, 3 univpll_d3; MFGPLL CON0/CON1/CON3 0x248/0x24c/0x254) */
+          #define CK_CFG_UPDATE           0x004
+          #define CK_CFG_UPDATE_MFG       (1u << 4)       /* MT6781: bit 2 */
+          #define CK_CFG_0                0x050           /* CLK_CFG_1 (MT6781: CLK_CFG_0 0x040) */
+          #define CK_CFG_0_SET            0x054
+          #define CK_CFG_0_CLR            0x058
+          #define CK_MFG_SEL_SHIFT        0               /* MT6781: 16 */
+          #define CK_MFG_SEL_MASK         (3u << 0)
+          #define CK_MFG_MFGPLL           1u
+          #define CK_MFG_PARK             2u              /* syspll_d3 while MFGPLL changes (MT6781: mainpll_d5) */
+          #define PLL_MFG_CON0            0x248   /* bit 0 EN */
+          #define PLL_MFG_CON1            0x24c
+          #define PLL_MFG_PWR_CON0        0x254   /* MFGPLL_CON3: bit 0 PWR_ON, bit 1 ISO */
+          """)
+
+          # Bus protection: two steps in INFRA PROT, acked in PROT_STA1
+          rep("""/* MFG1 bus protection steps (infracfg_ao), set in this order on power-off, released in reverse. */
+          static const struct { uint32_t set, clr, sta, mask; } gMfgProt[4] = {
+          \t{ INFRA_PROT1_SET, INFRA_PROT1_CLR, INFRA_PROT1_STA1, 0x18000000 },
+          \t{ INFRA_PROT_SET, INFRA_PROT_CLR, INFRA_PROT_STA1, 0x00600000 },
+          \t{ INFRA_PROT_SET, INFRA_PROT_CLR, INFRA_PROT_STA1, 0x02000000 },
+          \t{ INFRA_PROT1_SET, INFRA_PROT1_CLR, INFRA_PROT1_STA1, 0x20000000 },
+          };
+          """, """/* MFG's bus protection steps (infracfg_ao, clk-mt6768-pg.c), set in this order on power-off, released in
+           * reverse: both in INFRA PROT, step 1 bit 25, step 2 bits 21 and 22, acked in PROT_STA1. */
+          static const struct { uint32_t set, clr, sta, mask; } gMfgProt[2] = {
+          \t{ INFRA_PROT_SET, INFRA_PROT_CLR, INFRA_PROT_STA1, 1u << 25 },
+          \t{ INFRA_PROT_SET, INFRA_PROT_CLR, INFRA_PROT_STA1, (1u << 21) | (1u << 22) },
+          };
+          """)
+
+          # mtcmosOn
+          rep("""bool
+          MappleGPUAccelerator::mtcmosOn(uint32_t n, char **out, char *end)
+          {
+          \tuint32_t con = SPM_MFG_PWR_CON(n), bit = MFG_STATUS_BIT(n);
+          \tif ((rd32(fSpm, SPM_PWR_STATUS) & bit) && (rd32(fSpm, SPM_PWR_STATUS_2ND) & bit)) {
+          \t\tif (n == 1) {
+          \t\t\tprotRelease();  /* a power-off that gave up may have left it set */
+          \t\t}
+          \t\tsay(out, end, "  MFG%u already on (pwr_con 0x%08x)\\n", n, rd32(fSpm, con));
+          \t\treturn true;
+          \t}
+          \tset32(fSpm, con, PWR_ON);
+          \tset32(fSpm, con, PWR_ON_2ND);
+          \tif (!pollUs(1000, [&]{ return (rd32(fSpm, SPM_PWR_STATUS) & bit) && (rd32(fSpm, SPM_PWR_STATUS_2ND) & bit); })) {
+          \t\tsay(out, end, "  MFG%u: no power ack (pwr_con 0x%08x status 0x%08x/0x%08x)\\n", n, rd32(fSpm, con),
+          \t\t    rd32(fSpm, SPM_PWR_STATUS), rd32(fSpm, SPM_PWR_STATUS_2ND));
+          \t\treturn false;
+          \t}
+          \tclr32(fSpm, con, PWR_CLK_DIS);
+          \tclr32(fSpm, con, PWR_ISO);
+          \tset32(fSpm, con, PWR_RST_B);
+          \tclr32(fSpm, con, PWR_SRAM_PDN);
+          \tif (!pollUs(1000, [&]{ return !(rd32(fSpm, con) & PWR_SRAM_PDN_ACK); })) {
+          \t\tsay(out, end, "  MFG%u: no SRAM ack (pwr_con 0x%08x)\\n", n, rd32(fSpm, con));
+          \t\treturn false;
+          \t}
+          \tif (n == 1) {
+          \t\tprotRelease();
+          \t}
+          \tsay(out, end, "  MFG%u on (pwr_con 0x%08x)\\n", n, rd32(fSpm, con));
+          \treturn true;
+          }
+          """, """bool
+          MappleGPUAccelerator::mtcmosOn(uint32_t n, char **out, char *end)
+          {
+          \tuint32_t con = gMfgDom[n].con, bit = gMfgDom[n].bit;
+          \tif ((rd32(fSpm, SPM_PWR_STATUS) & bit) && (rd32(fSpm, SPM_PWR_STATUS_2ND) & bit)) {
+          \t\tif (n == 1) {
+          \t\t\tprotRelease();  /* a power-off that gave up may have left it set */
+          \t\t}
+          \t\tsay(out, end, "  MFG%u already on (pwr_con 0x%08x)\\n", n, rd32(fSpm, con));
+          \t\treturn true;
+          \t}
+          \tset32(fSpm, con, PWR_ON);
+          \tset32(fSpm, con, PWR_ON_2ND);
+          \tif (!pollUs(1000, [&]{ return (rd32(fSpm, SPM_PWR_STATUS) & bit) && (rd32(fSpm, SPM_PWR_STATUS_2ND) & bit); })) {
+          \t\tsay(out, end, "  MFG%u: no power ack (pwr_con 0x%08x status 0x%08x/0x%08x)\\n", n, rd32(fSpm, con),
+          \t\t    rd32(fSpm, SPM_PWR_STATUS), rd32(fSpm, SPM_PWR_STATUS_2ND));
+          \t\treturn false;
+          \t}
+          \tclr32(fSpm, con, PWR_CLK_DIS);
+          \tclr32(fSpm, con, PWR_ISO);
+          \tset32(fSpm, con, PWR_RST_B);
+          \tif (gMfgDom[n].sram) {
+          \t\tclr32(fSpm, con, PWR_SRAM_PDN);
+          \t\tif (!pollUs(1000, [&]{ return !(rd32(fSpm, con) & PWR_SRAM_PDN_ACK); })) {
+          \t\t\tsay(out, end, "  MFG%u: no SRAM ack (pwr_con 0x%08x)\\n", n, rd32(fSpm, con));
+          \t\t\treturn false;
+          \t\t}
+          \t}
+          \tif (n == 1) {
+          \t\tprotRelease();
+          \t}
+          \tsay(out, end, "  MFG%u on (pwr_con 0x%08x)\\n", n, rd32(fSpm, con));
+          \treturn true;
+          }
+          """)
+
+          # mtcmosOff
+          rep("""\tuint32_t con = SPM_MFG_PWR_CON(n), bit = MFG_STATUS_BIT(n);
+          \tif (!(rd32(fSpm, SPM_PWR_STATUS) & bit) && !(rd32(fSpm, SPM_PWR_STATUS_2ND) & bit)) {
+          \t\treturn true;
+          \t}
+          \tif (n == 1) {
+          \t\tfor (int i = 0; i < 4; i++) {
+          \t\t\twr32(fInfra, gMfgProt[i].set, gMfgProt[i].mask);
+          \t\t\tif (!pollUs(1000, [&]{ return (rd32(fInfra, gMfgProt[i].sta) & gMfgProt[i].mask) == gMfgProt[i].mask; })) {
+          \t\t\t\t/* the bus did not drain: powering off now could hang it; leave MFG1 on and usable */
+          \t\t\t\tsay(out, end, "  MFG1: bus protection step %d not acknowledged (sta 0x%08x), left on\\n", i + 1,
+          \t\t\t\t    rd32(fInfra, gMfgProt[i].sta));
+          \t\t\t\tprotRelease(i);
+          \t\t\t\treturn false;
+          \t\t\t}
+          \t\t}
+          \t}
+          \tset32(fSpm, con, PWR_SRAM_PDN);
+          \tif (!pollUs(1000, [&]{ return (rd32(fSpm, con) & PWR_SRAM_PDN_ACK) != 0; })) {
+          \t\tsay(out, end, "  MFG%u: no SRAM power-down ack\\n", n);
+          \t}
+          """, """\tuint32_t con = gMfgDom[n].con, bit = gMfgDom[n].bit;
+          \tif (!(rd32(fSpm, SPM_PWR_STATUS) & bit) && !(rd32(fSpm, SPM_PWR_STATUS_2ND) & bit)) {
+          \t\treturn true;
+          \t}
+          \tif (n == 1) {
+          \t\tfor (int i = 0; i < 2; i++) {
+          \t\t\twr32(fInfra, gMfgProt[i].set, gMfgProt[i].mask);
+          \t\t\tif (!pollUs(1000, [&]{ return (rd32(fInfra, gMfgProt[i].sta) & gMfgProt[i].mask) == gMfgProt[i].mask; })) {
+          \t\t\t\t/* the bus did not drain: powering off now could hang it; leave the MFG domain on and usable */
+          \t\t\t\tsay(out, end, "  MFG: bus protection step %d not acknowledged (sta 0x%08x), left on\\n", i + 1,
+          \t\t\t\t    rd32(fInfra, gMfgProt[i].sta));
+          \t\t\t\tprotRelease(i);
+          \t\t\t\treturn false;
+          \t\t\t}
+          \t\t}
+          \t}
+          \tif (gMfgDom[n].sram) {
+          \t\tset32(fSpm, con, PWR_SRAM_PDN);
+          \t\tif (!pollUs(1000, [&]{ return (rd32(fSpm, con) & PWR_SRAM_PDN_ACK) != 0; })) {
+          \t\t\tsay(out, end, "  MFG%u: no SRAM power-down ack\\n", n);
+          \t\t}
+          \t}
+          """)
+
+          # mfgClock: park on syspll_d3, no mfg_sel power-down bit on MT6768
+          rep("""/* MFGPLL to the OPP's frequency, mfg_sel parked on mainpll_d5 while it changes (gpufreq's frequency switch). */
+          void
+          MappleGPUAccelerator::mfgClock(uint32_t opp, char **out, char *end)
+          {
+          \tuint32_t cfg = rd32(fTopck, CK_CFG_0);
+          \tif (rd32(fApmixed, PLL_MFG_CON0) & 1) {
+          \t\twr32(fTopck, CK_CFG_0_CLR, CK_MFG_SEL_MASK);
+          \t\twr32(fTopck, CK_CFG_0_SET, CK_MFG_MAINPLL_D5 << CK_MFG_SEL_SHIFT);
+          \t\twr32(fTopck, CK_CFG_UPDATE, CK_CFG_UPDATE_MFG);
+          \t\tIODelay(20);
+          \t}
+          \tif (!(rd32(fApmixed, PLL_MFG_PWR_CON0) & 1)) {
+          \t\tset32(fApmixed, PLL_MFG_PWR_CON0, 1u << 0);
+          \t\tIODelay(1);
+          \t}
+          \tclr32(fApmixed, PLL_MFG_PWR_CON0, 1u << 1);
+          \tIODelay(1);
+          \twr32(fApmixed, PLL_MFG_CON1, mfgpllCon1(gMappleOpp[opp].khz));
+          \tset32(fApmixed, PLL_MFG_CON0, 1u << 0);
+          \tIODelay(20);
+          \tif (cfg & CK_MFG_PDN) {
+          \t\twr32(fTopck, CK_CFG_0_CLR, CK_MFG_PDN);
+          \t}
+          \twr32(fTopck, CK_CFG_0_CLR, CK_MFG_SEL_MASK);
+          """, """/* MFGPLL to the OPP's frequency, mfg_sel parked on syspll_d3 while it changes (gpufreq's frequency switch). */
+          void
+          MappleGPUAccelerator::mfgClock(uint32_t opp, char **out, char *end)
+          {
+          \tuint32_t cfg = rd32(fTopck, CK_CFG_0);
+          \tif (rd32(fApmixed, PLL_MFG_CON0) & 1) {
+          \t\twr32(fTopck, CK_CFG_0_CLR, CK_MFG_SEL_MASK);
+          \t\twr32(fTopck, CK_CFG_0_SET, CK_MFG_PARK << CK_MFG_SEL_SHIFT);
+          \t\twr32(fTopck, CK_CFG_UPDATE, CK_CFG_UPDATE_MFG);
+          \t\tIODelay(20);
+          \t}
+          \tif (!(rd32(fApmixed, PLL_MFG_PWR_CON0) & 1)) {
+          \t\tset32(fApmixed, PLL_MFG_PWR_CON0, 1u << 0);
+          \t\tIODelay(1);
+          \t}
+          \tclr32(fApmixed, PLL_MFG_PWR_CON0, 1u << 1);
+          \tIODelay(1);
+          \twr32(fApmixed, PLL_MFG_CON1, mfgpllCon1(gMappleOpp[opp].khz));
+          \tset32(fApmixed, PLL_MFG_CON0, 1u << 0);
+          \tIODelay(20);
+          \twr32(fTopck, CK_CFG_0_CLR, CK_MFG_SEL_MASK);
+          """)
+
+          # mfgOn: MT6768 mfg_cfg has only the BG3D clock gate (no async/global/q-channel/timestamp/ACP setup)
+          rep("""\t/* clock gate, then the mfgcfg setup gpufreq does after power on */
+          \twr32(fMfgcfg, MFG_CG_CLR, MFG_CG_BG3D);
+          \tset32(fMfgcfg, MFG_ASYNC_CON, (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25));
+          \tclr32(fMfgcfg, MFG_GLOBAL_CON, (1u << 10) | (1u << 9));
+          \tset32(fMfgcfg, MFG_QCHANNEL_CON, 1u << 4);
+          \tclr32(fMfgcfg, MFG_GLOBAL_CON, (1u << 19) | (1u << 8));
+          \tset32(fMfgcfg, MFG_ASYNC_CON_1, 1u << 0);
+          \tset32(fMfgcfg, MFG_I2M_PROTECTOR, 1u << 0);
+          \twr32(fMfgcfg, MFG_TIMESTAMP, 1);
+          \tif (!fAcpDone) {
+          \t\tset32(fInfra, INFRA_ACP_CON, 1u << 9);
+          \t\tfAcpDone = true;
+          \t}
+          \tsay(out, end, "mfgcfg: cg 0x%08x async 0x%08x/0x%08x global 0x%08x qchannel 0x%08x\\n",
+          \t    rd32(fMfgcfg, MFG_CG_CON), rd32(fMfgcfg, MFG_ASYNC_CON), rd32(fMfgcfg, MFG_ASYNC_CON_1),
+          \t    rd32(fMfgcfg, MFG_GLOBAL_CON), rd32(fMfgcfg, MFG_QCHANNEL_CON));
+          \treturn (rd32(fMfgcfg, MFG_CG_CON) & MFG_CG_BG3D) == 0;
+          """, """\t/* MT6768's mfg_cfg has only the BG3D clock gate: clear it, nothing else to set up */
+          \twr32(fMfgcfg, MFG_CG_CLR, MFG_CG_BG3D);
+          \tsay(out, end, "mfgcfg: cg 0x%08x\\n", rd32(fMfgcfg, MFG_CG_CON));
+          \treturn (rd32(fMfgcfg, MFG_CG_CON) & MFG_CG_BG3D) == 0;
+          """)
+
+          # mfgOff: no q-channel / bus-idle registers on MT6768
+          rep("""\tuint32_t st = rd32(fSpm, SPM_PWR_STATUS) & rd32(fSpm, SPM_PWR_STATUS_2ND);
+          \tif ((st & MFG_STATUS_BIT(0)) && (st & MFG_STATUS_BIT(1))) {
+          \t\t/* wait for the GPU bus to go idle */
+          \t\twr32(fMfgcfg, MFG_QCHANNEL_CON, 1);
+          \t\twr32(fMfgcfg, MFG_BUS_IDLE_CON, 3);
+          \t\tif (!pollUs(10000, [&]{ return (rd32(fMfgcfg, MFG_BUS_IDLE_STA) & (1u << 2)) != 0; })) {
+          \t\t\tsay(out, end, "  bus not idle (0x%08x)\\n", rd32(fMfgcfg, MFG_BUS_IDLE_STA));
+          \t\t}
+          \t\twr32(fMfgcfg, MFG_CG_SET, MFG_CG_BG3D);
+          \t}
+          \tfor (int n = 3; n >= 0; n--) {
+          \t\tif (!mtcmosOff((uint32_t)n, out, end)) {
+          \t\t\twr32(fMfgcfg, MFG_CG_CLR, MFG_CG_BG3D);
+          \t\t\tsay(out, end, "MFG off aborted: MFG0/MFG1, clock and rails left on\\n");
+          \t\t\treturn;
+          \t\t}
+          \t}
+          \tst = rd32(fSpm, SPM_PWR_STATUS) & rd32(fSpm, SPM_PWR_STATUS_2ND);
+          \tif (!(st & MFG_STATUS_BIT(0))) {
+          """, """\tuint32_t st = rd32(fSpm, SPM_PWR_STATUS) & rd32(fSpm, SPM_PWR_STATUS_2ND);
+          \tif ((st & gMfgDom[0].bit) && (st & gMfgDom[1].bit)) {
+          \t\twr32(fMfgcfg, MFG_CG_SET, MFG_CG_BG3D);
+          \t}
+          \tfor (int n = 3; n >= 0; n--) {
+          \t\tif (!mtcmosOff((uint32_t)n, out, end)) {
+          \t\t\twr32(fMfgcfg, MFG_CG_CLR, MFG_CG_BG3D);
+          \t\t\tsay(out, end, "MFG off aborted: MFG, clock and rails left on\\n");
+          \t\t\treturn;
+          \t\t}
+          \t}
+          \tst = rd32(fSpm, SPM_PWR_STATUS) & rd32(fSpm, SPM_PWR_STATUS_2ND);
+          \tif (!(st & gMfgDom[1].bit)) {
+          """)
+
+          # mfgDump
+          rep("""\tsay(out, end, "spm: status 0x%08x 2nd 0x%08x | mfg0 0x%08x mfg1 0x%08x mfg2 0x%08x mfg3 0x%08x\\n", s1, s2,
+          \t    rd32(fSpm, SPM_MFG_PWR_CON(0)), rd32(fSpm, SPM_MFG_PWR_CON(1)), rd32(fSpm, SPM_MFG_PWR_CON(2)),
+          \t    rd32(fSpm, SPM_MFG_PWR_CON(3)));
+          \tuint32_t cfg = rd32(fTopck, CK_CFG_0);
+          \tsay(out, end, "clk_cfg_0 0x%08x (mfg_sel %u%s) | mfgpll con0 0x%08x con1 0x%08x pwr 0x%08x\\n", cfg,
+          \t    (cfg & CK_MFG_SEL_MASK) >> CK_MFG_SEL_SHIFT, (cfg & CK_MFG_PDN) ? ", pdn" : "", rd32(fApmixed, PLL_MFG_CON0),
+          \t    rd32(fApmixed, PLL_MFG_CON1), rd32(fApmixed, PLL_MFG_PWR_CON0));
+          \tsay(out, end, "infra: prot sta1 0x%08x sta1_1 0x%08x acp 0x%08x\\n", rd32(fInfra, INFRA_PROT_STA1),
+          \t    rd32(fInfra, INFRA_PROT1_STA1), rd32(fInfra, INFRA_ACP_CON));
+          \tif ((s1 & s2 & MFG_STATUS_BIT(0)) && (s1 & s2 & MFG_STATUS_BIT(1))) {
+          \t\tsay(out, end, "mfgcfg: cg 0x%08x async 0x%08x global 0x%08x qchannel 0x%08x\\n", rd32(fMfgcfg, MFG_CG_CON),
+          \t\t    rd32(fMfgcfg, MFG_ASYNC_CON), rd32(fMfgcfg, MFG_GLOBAL_CON), rd32(fMfgcfg, MFG_QCHANNEL_CON));
+          \t} else {
+          \t\tsay(out, end, "mfgcfg: MFG0/MFG1 off, not read\\n");
+          \t}
+          """, """\tsay(out, end, "spm: status 0x%08x 2nd 0x%08x | pwr_con 0x%08x 0x%08x 0x%08x 0x%08x\\n", s1, s2,
+          \t    rd32(fSpm, gMfgDom[0].con), rd32(fSpm, gMfgDom[1].con), rd32(fSpm, gMfgDom[2].con),
+          \t    rd32(fSpm, gMfgDom[3].con));
+          \tuint32_t cfg = rd32(fTopck, CK_CFG_0);
+          \tsay(out, end, "clk_cfg_1 0x%08x (mfg_sel %u) | mfgpll con0 0x%08x con1 0x%08x pwr 0x%08x\\n", cfg,
+          \t    (cfg & CK_MFG_SEL_MASK) >> CK_MFG_SEL_SHIFT, rd32(fApmixed, PLL_MFG_CON0),
+          \t    rd32(fApmixed, PLL_MFG_CON1), rd32(fApmixed, PLL_MFG_PWR_CON0));
+          \tsay(out, end, "infra: prot sta1 0x%08x acp 0x%08x\\n", rd32(fInfra, INFRA_PROT_STA1),
+          \t    rd32(fInfra, INFRA_ACP_CON));
+          \tif ((s1 & s2 & gMfgDom[0].bit) && (s1 & s2 & gMfgDom[1].bit)) {
+          \t\tsay(out, end, "mfgcfg: cg 0x%08x\\n", rd32(fMfgcfg, MFG_CG_CON));
+          \t} else {
+          \t\tsay(out, end, "mfgcfg: MFG off, not read\\n");
+          \t}
+          """)
+
+          # Mali bring-up: the G57 (Valhall) quirks and coherency register are not for the G52 (Bifrost)
+          rep("""\treadFeatures();
+          \t/* Panfrost's quirks for G57: TTRX_2968/TTRX_3162 varying algorithm (all revisions), IDVS group size */
+          \twr(GPU_SHADER_CONFIG, rd(GPU_SHADER_CONFIG) | SC_VAR_ALGORITHM);
+          \twr(GPU_JM_CONFIG, rd(GPU_JM_CONFIG) | JM_IDVS_GROUP_SIZE(0xf));
+          \twr(GPU_COHERENCY_ENABLE, COHERENCY_NONE);
+          """, """\treadFeatures();
+          \t/* Panfrost's quirks for G57 (Valhall, product 0x9093): TTRX_2968/TTRX_3162 varying algorithm, IDVS group
+          \t * size and coherency off. merlinx's G52 (Bifrost, product 0x7402) has none of these. */
+          \tif ((id >> 16) == 0x9093) {
+          \t\twr(GPU_SHADER_CONFIG, rd(GPU_SHADER_CONFIG) | SC_VAR_ALGORITHM);
+          \t\twr(GPU_JM_CONFIG, rd(GPU_JM_CONFIG) | JM_IDVS_GROUP_SIZE(0xf));
+          \t\twr(GPU_COHERENCY_ENABLE, COHERENCY_NONE);
+          \t}
+          """)
+
+          rep('"clock: %u MHz, mfgpll con0 0x%08x con1 0x%08x pwr 0x%08x, clk_cfg_0 0x%08x (was 0x%08x)\\n",',
+              '"clock: %u MHz, mfgpll con0 0x%08x con1 0x%08x pwr 0x%08x, clk_cfg_1 0x%08x (was 0x%08x)\\n",')
+
+          p.write_text(s)
+          print("MappleGPU.cpp: adapted for MT6768 (Mali-G52 MC2)")
+          PYEOF_GPU
+          python3 "$GITHUB_WORKSPACE/patch_gpu_mt6768.py" open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MappleGPU.cpp
+          grep -n 'gMfgDom\|CK_CFG_UPDATE_MFG\|PLL_MFG_CON0   ' open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MappleGPU.cpp | head -8
       - name: Teach the 18.7 line's mkadt.py about merlinx (ADT)
         run: |
           cat > "$GITHUB_WORKSPACE/patch_mkadt_merlinx.py" <<'PYEOF_MKADT'
