@@ -46,7 +46,7 @@ jobs:
           repo init -u https://github.com/open-mapple/manifest -b ipados-18.7-xnu11215 --depth=1 --no-clone-bundle
           repo sync -c --no-tags -j4 build/mapple vendor/mapple kernel/mediatek/mt6781 kernel/mediatek/common kernel/mapple
           # MT6768 is not in Open Mapple yet: take the MT6781 layer and give it MT6768's values in the next steps.
-          git clone --depth 1 --branch ipados-18.7-xnu11215 https://github.com/open-mapple/xnu_kernel_mediatek_mt6781 kernel/mediatek/mt6768
+          [ -d kernel/mediatek/mt6768 ] || git clone --depth 1 --branch ipados-18.7-xnu11215 https://github.com/open-mapple/xnu_kernel_mediatek_mt6781 kernel/mediatek/mt6768
           ls kernel/mediatek/mt6768
           git -C kernel/mapple log --oneline -1
           # Phone apps (userland) are not built here: drop the Xcode 27.3 pin for them so mka does not ask for it.
@@ -65,7 +65,7 @@ jobs:
           	defconfig	merlinx_defconfig
           	maintainer	moonster07
           	# mp_cpufreq/mp_therm/mp_gpu off for the first tests: the copied MT6781 layer has MT6781 values there.
-          	cmdline	mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3
+          	cmdline	mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 mp_ufsrw=1 mp_rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 mp_dataprotect=1 mp_sbx_sentinel=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3
           	adt	--merlinx
           	loader	-DXNU_SHIM=1 -DMENU_DEFAULT_XNU=1
           	payload_max	0x3fe0000
@@ -205,8 +205,9 @@ jobs:
           # config/MASTER.arm64.mt6768 from the MT6781 one
           src = MT / "config/MASTER.arm64.mt6781"
           dst = MT / "config/MASTER.arm64.mt6768"
-          dst.write_text(src.read_text().replace("MT6781", "MT6768"))
-          src.unlink()
+          if src.exists():
+              dst.write_text(src.read_text().replace("MT6781", "MT6768"))
+              src.unlink()
           print("config/MASTER.arm64.mt6768")
 
           # board_config_mapple.h for MT6768
@@ -221,7 +222,7 @@ jobs:
 
           /* What this phone ships with; anything on the boot line overrides it (pexpert/gen/bootargs.c). */
           #define MAPPLE_BOARD_BOOT_ARGS \
-          	"mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3"
+          	"mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 mp_ufsrw=1 mp_rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 mp_dataprotect=1 mp_sbx_sentinel=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3"
 
           #endif  /* ARM64_BOARD_CONFIG_MT6768 */
           """)
@@ -260,10 +261,10 @@ jobs:
           # early screen console: merlinx's LK framebuffer (0x7cdb0000, 1080x2340, pitch 4352)
           p = MP / "osfmk/arm64/early_console.h"
           s = p.read_text()
-          assert "MERLINX_EARLY_CONSOLE" not in s
           old = "#if defined(MAPPLE_EARLY_CONSOLE) && defined(VIVA_EARLY_CONSOLE)\n"
-          assert old in s
-          new = ("#if defined(MERLINX_EARLY_CONSOLE)\n"
+          if "MERLINX_EARLY_CONSOLE" not in s:
+            assert old in s
+            new = ("#if defined(MERLINX_EARLY_CONSOLE)\n"
                  "#define EARLY_CONSOLE             1\n"
                  "#define EARLY_CONSOLE_FB_PHYS     0x7cdb0000\n"
                  "#define EARLY_CONSOLE_FB_BLOCK    0x7c000000\n"
@@ -271,8 +272,8 @@ jobs:
                  "#define EARLY_CONSOLE_FB_ROWS     2340\n"
                  "#define EARLY_CONSOLE_STAGE0      (0x7cdb0000 + 2308 * 4352)\n"
                  "#elif defined(MAPPLE_EARLY_CONSOLE) && defined(VIVA_EARLY_CONSOLE)\n")
-          p.write_text(s.replace(old, new, 1))
-          print("early_console.h: MERLINX block")
+            p.write_text(s.replace(old, new, 1))
+            print("early_console.h: MERLINX block")
 
           subprocess.run(["git", "-C", str(MT), "add", "-A"], check=True)
           print("mt6768 layer: files added to the git index")
@@ -1082,7 +1083,7 @@ jobs:
           echo "X15=$XCODE15_DEVELOPER_DIR X16=$XCODE16_DEVELOPER_DIR KDK=$KDKROOT"
           mka kernel || {
             echo "===== mka kernel FAILED; last 120 lines of build.log ====="
-            tail -n 120 open-mapple/out/target/product/merlinx/obj/kernel/build.log
+            tail -n 120 out/target/product/merlinx/obj/kernel/build.log
             echo "===== end of build.log tail ====="
             exit 1
           }
