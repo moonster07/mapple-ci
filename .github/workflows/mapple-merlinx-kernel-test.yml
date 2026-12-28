@@ -751,7 +751,7 @@ jobs:
           \t{
           \t\tstatic uint32_t diagTicks;
           \t\tdiagTicks++;
-          \t\tif (diagTicks % 3 == 0) {
+          \t\tif (diagTicks % 10 == 0) {
           \t\t\tIOLog("GPU: alive %u s, powered %d, clk %u MHz, faults job %llu mmu %llu gpu %llu, timeouts %llu, resets %llu, live jobs %llu\\n",
           \t\t\t    diagTicks, self->fPowered ? 1 : 0, gMappleGPUMHz, self->fJobFaults, self->fMmuFaults,
           \t\t\t    self->fGpuFaults, self->fTimeouts, self->fResets, self->fJobsLive);
@@ -766,6 +766,99 @@ jobs:
           python3 "$GITHUB_WORKSPACE/patch_gpu_mt6768.py" open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MappleGPU.cpp
           grep -n 'gMfgDom\|CK_CFG_UPDATE_MFG\|PLL_MFG_CON0   ' open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MappleGPU.cpp | head -8
           grep -n 'GPU: alive\|opens a vgpu client\|VM created for' open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MappleGPU.cpp | head -8
+      - name: Add boot stage trace markers (BOOT lines) to MTKPwrap and bsd_init
+        run: |
+          cat > "$GITHUB_WORKSPACE/patch_boot_trace.py" <<'PYEOF_BOOT'
+          #!/usr/bin/env python3
+          """Add short BOOT: markers to MTKPwrap::start and bsd_init/bsdinit_task/load_init_program.
+
+          Tells where the boot thread stops on the screen console. Idempotent.
+          Usage: patch_boot_trace.py <MTKPwrap.cpp> <bsd_init.c> <kern_exec.c>
+          """
+          import pathlib, sys
+
+          pwrap = pathlib.Path(sys.argv[1])
+          bsd = pathlib.Path(sys.argv[2])
+          exec = pathlib.Path(sys.argv[3])
+
+          MARK = "BOOT: "
+
+
+          def patch(path, reps, mark_str, fn="IOLog"):
+              s = path.read_text()
+              if mark_str in s:
+                  print(path, ": already traced")
+                  return
+              for old, new in reps:
+                  assert s.count(old) == 1, (path, "not found exactly once:", old[:70], s.count(old))
+                  if fn != "IOLog":
+                      new = new.replace("IOLog(", fn + "(")
+                  s = s.replace(old, new, 1)
+              path.write_text(s)
+              print(path, ": boot trace added")
+
+
+          patch(pwrap, [
+              ("\tgMapplePwrap = this;\n\tmt6781_cpufreq_start();\n",
+               "\tgMapplePwrap = this;\n\tIOLog(\"BOOT: pwrap up\\n\");\n\tmt6781_cpufreq_start();\n"
+               "\tIOLog(\"BOOT: cpufreq_start done\\n\");\n"),
+              ("\tmtk_audio_start();\n\tmtk_scp_start();\n\tmtk_cam_start();\n\tmtk_ccci_start();\n\tregisterService();\n",
+               "\tmtk_audio_start();\n\tIOLog(\"BOOT: audio_start done\\n\");\n"
+               "\tmtk_scp_start();\n\tIOLog(\"BOOT: scp_start done\\n\");\n"
+               "\tmtk_cam_start();\n\tIOLog(\"BOOT: cam_start done\\n\");\n"
+               "\tmtk_ccci_start();\n\tIOLog(\"BOOT: ccci_start done\\n\");\n"
+               "\tregisterService();\n\tIOLog(\"BOOT: pwrap registered\\n\");\n"),
+              ("\tMappleDTNub::publishChildren(this, provider);\n\treturn true;\n}\n",
+               "\tIOLog(\"BOOT: rtc done\\n\");\n\tMappleDTNub::publishChildren(this, provider);\n"
+               "\tIOLog(\"BOOT: children published\\n\");\n\treturn true;\n}\n"),
+          ], MARK)
+
+          patch(bsd, [
+              ("\tbsd_init_kprintf(\"calling IOKitInitializeTime\\n\");\n\tIOKitInitializeTime();\n",
+               "\tIOLog(\"BOOT: before IOKitInitializeTime\\n\");\n"
+               "\tbsd_init_kprintf(\"calling IOKitInitializeTime\\n\");\n\tIOKitInitializeTime();\n"
+               "\tIOLog(\"BOOT: after IOKitInitializeTime\\n\");\n"),
+              ("\tbsd_init_kprintf(\"calling inittodr\\n\");\n\tinittodr(0);\n",
+               "\tIOLog(\"BOOT: before inittodr\\n\");\n"
+               "\tbsd_init_kprintf(\"calling inittodr\\n\");\n\tinittodr(0);\n"
+               "\tIOLog(\"BOOT: before mountroot\\n\");\n"),
+              ("\t\tbsd_init_kprintf(\"vfs_mountroot\\n\");\n\t\tif (0 == (err = vfs_mountroot())) {\n\t\t\tbreak;\n\t\t}\n",
+               "\t\tbsd_init_kprintf(\"vfs_mountroot\\n\");\n\t\tif (0 == (err = vfs_mountroot())) {\n"
+               "\t\t\tIOLog(\"BOOT: root mounted\\n\");\n\t\t\tbreak;\n\t\t}\n"),
+              ("\tIOSecureBSDRoot(rootdevice);\n\n\tmountlist.tqh_first->mnt_flag |= MNT_ROOTFS;\n",
+               "\tIOLog(\"BOOT: before IOSecureBSDRoot\\n\");\n\tIOSecureBSDRoot(rootdevice);\n\n"
+               "\tmountlist.tqh_first->mnt_flag |= MNT_ROOTFS;\n"),
+              ("\tset_rootvnode(init_rootvnode);\n\tlck_rw_unlock_exclusive(&rootvnode_rw_lock);\n"
+               "\tinit_rootvnode = NULLVP;  /* use rootvnode after this point */\n",
+               "\tset_rootvnode(init_rootvnode);\n\tlck_rw_unlock_exclusive(&rootvnode_rw_lock);\n"
+               "\tinit_rootvnode = NULLVP;  /* use rootvnode after this point */\n"
+               "\tIOLog(\"BOOT: root vnode set\\n\");\n"),
+              ("\t\tbsd_init_kprintf(\"calling devfs_kernel_mount\\n\");\n\t\tdevfs_kernel_mount(mounthere);\n",
+               "\t\tbsd_init_kprintf(\"calling devfs_kernel_mount\\n\");\n\t\tdevfs_kernel_mount(mounthere);\n"
+               "\t\tIOLog(\"BOOT: devfs mounted\\n\");\n"),
+              ("\tbsd_init_kprintf(\"calling siginit\\n\");\n\tsiginit(kernproc);\n\n"
+               "\tbsd_init_kprintf(\"calling bsd_utaskbootstrap\\n\");\n\tbsd_utaskbootstrap();\n",
+               "\tbsd_init_kprintf(\"calling siginit\\n\");\n\tsiginit(kernproc);\n\n"
+               "\tbsd_init_kprintf(\"calling bsd_utaskbootstrap\\n\");\n\tbsd_utaskbootstrap();\n"
+               "\tIOLog(\"BOOT: utaskbootstrap done\\n\");\n"),
+              ("\tbsd_init_kprintf(\"done\\n\");\n}\n",
+               "\tIOLog(\"BOOT: bsd_init done\\n\");\n\tbsd_init_kprintf(\"done\\n\");\n}\n"),
+              ("\tprocess_name(\"init\", p);\n\n\t/* Set up exception-to-signal reflection */\n",
+               "\tprocess_name(\"init\", p);\n\tIOLog(\"BOOT: bsdinit_task start\\n\");\n\n"
+               "\t/* Set up exception-to-signal reflection */\n"),
+              ("\tvm_init_before_launchd();\n\n#if CONFIG_XNUPOST\n",
+               "\tvm_init_before_launchd();\n\tIOLog(\"BOOT: bsdinit_task before load_init_program\\n\");\n\n"
+               "#if CONFIG_XNUPOST\n"),
+          ], MARK, "printf")
+
+          patch(exec, [
+              ("\tmach_vm_offset_t scratch_addr = 0;\n\tmach_vm_size_t map_page_size = vm_map_page_size(map);\n",
+               "\tmach_vm_offset_t scratch_addr = 0;\n\tmach_vm_size_t map_page_size = vm_map_page_size(map);\n"
+               "\tIOLog(\"BOOT: load_init_program enter\\n\");\n"),
+          ], MARK, "printf")
+          PYEOF_BOOT
+          python3 "$GITHUB_WORKSPACE/patch_boot_trace.py" open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MTKPwrap.cpp open-mapple/kernel/mapple/bsd/kern/bsd_init.c open-mapple/kernel/mapple/bsd/kern/kern_exec.c
+          grep -n 'BOOT: ' open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MTKPwrap.cpp open-mapple/kernel/mapple/bsd/kern/bsd_init.c open-mapple/kernel/mapple/bsd/kern/kern_exec.c | head -30
       - name: Teach the 18.7 line's mkadt.py about merlinx (ADT)
         run: |
           cat > "$GITHUB_WORKSPACE/patch_mkadt_merlinx.py" <<'PYEOF_MKADT'
