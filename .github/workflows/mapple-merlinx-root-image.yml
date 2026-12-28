@@ -51,11 +51,13 @@ jobs:
           # mkiosroot-macos.sh copies files with GNU rsync (it reads through macOS's APFS driver and keeps no BSD flags/xattrs)
           brew install rsync
           /opt/homebrew/bin/rsync --version | head -1
-      - name: Sync Open Mapple's iPadOS 18.7 line (build tools and vendor config only)
+      - name: Sync Open Mapple's iPadOS 18.7 line (build tools, vendor config and userland tools only)
         run: |
           mkdir open-mapple && cd open-mapple
           repo init -u https://github.com/open-mapple/manifest -b ipados-18.7-xnu11215 --depth=1 --no-clone-bundle
-          repo sync -c --no-tags -j4 build/mapple vendor/mapple
+          # mapple/userland has tools/launchd-add.py, which root-tweaks.py imports
+          repo sync -c --no-tags -j4 build/mapple vendor/mapple mapple/userland
+          ls -la mapple/userland/tools/launchd-add.py
           ls -la build/mapple/tools
           grep -n 'root_ipsw' vendor/mapple/config/common.conf
           # Phone apps are not built here: drop the Xcode 27.3 pin so mka does not ask for it.
