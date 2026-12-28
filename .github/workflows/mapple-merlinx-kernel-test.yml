@@ -279,7 +279,7 @@ jobs:
           print("mt6768 layer: files added to the git index")
           EOF
           grep -rn 'MAPPLE_MEDIATEK' kernel/mediatek/mt6768/makedefs/MakeInc.boards
-      - name: Give the Mali GPU driver MT6768's register values (Mali-G52 MC2)
+      - name: Give the Mali GPU driver MT6768's register values (Mali-G52 MC2) and boot trace lines
         run: |
           cat > "$GITHUB_WORKSPACE/patch_gpu_mt6768.py" <<'PYEOF_GPU'
           #!/usr/bin/env python3
@@ -667,11 +667,105 @@ jobs:
           rep('"clock: %u MHz, mfgpll con0 0x%08x con1 0x%08x pwr 0x%08x, clk_cfg_0 0x%08x (was 0x%08x)\\n",',
               '"clock: %u MHz, mfgpll con0 0x%08x con1 0x%08x pwr 0x%08x, clk_cfg_1 0x%08x (was 0x%08x)\\n",')
 
+          # ---- Boot trace lines (merlinx bring-up): where the boot goes after the accelerator is published ----
+          rep("""\tuint32_t stat = self->rd(GPU_IRQ_STATUS);
+          \tif (stat & (GPU_IRQ_FAULT | GPU_IRQ_MULTIPLE_FAULT)) {""",
+              """\tuint32_t stat = self->rd(GPU_IRQ_STATUS);
+          \t{
+          \t\tstatic uint32_t diag;
+          \t\tif (diag < 4) {
+          \t\t\tdiag++;
+          \t\t\tIOLog("GPU: gpu irq status 0x%08x\\n", stat);
+          \t\t}
+          \t}
+          \tif (stat & (GPU_IRQ_FAULT | GPU_IRQ_MULTIPLE_FAULT)) {""")
+
+          rep("""\tself->fastSync();       /* nothing armed while address spaces change (re-armed at the next kick) */
+          \tuint32_t stat = self->rd(MMU_INT_STAT);""",
+              """\tself->fastSync();       /* nothing armed while address spaces change (re-armed at the next kick) */
+          \tuint32_t stat = self->rd(MMU_INT_STAT);
+          \t{
+          \t\tstatic uint32_t diag;
+          \t\tif (diag < 4) {
+          \t\t\tdiag++;
+          \t\t\tIOLog("GPU: mmu irq stat 0x%08x\\n", stat);
+          \t\t}
+          \t}""")
+
+          rep("""\tself->fastSync();       /* the jobs the filter saw done, the ones it started */
+          \tuint32_t stat = self->rd(JOB_INT_STAT);""",
+              """\tself->fastSync();       /* the jobs the filter saw done, the ones it started */
+          \tuint32_t stat = self->rd(JOB_INT_STAT);
+          \t{
+          \t\tstatic uint32_t diag;
+          \t\tif (diag < 4) {
+          \t\t\tdiag++;
+          \t\t\tIOLog("GPU: job irq stat 0x%08x\\n", stat);
+          \t\t}
+          \t}""")
+
+          rep("""\tif (!fPowered) {
+          \t\treturn kIOReturnNotReady;
+          \t}
+          \tMappleGPUUserClient *client = new MappleGPUUserClient;""",
+              """\tif (!fPowered) {
+          \t\treturn kIOReturnNotReady;
+          \t}
+          \t{
+          \t\tchar proc[20];
+          \t\tproc_selfname(proc, sizeof(proc));
+          \t\tIOLog("GPU: %s[%d] opens a vgpu client\\n", proc, proc_selfpid());
+          \t}
+          \tMappleGPUUserClient *client = new MappleGPUUserClient;""")
+
+          rep("""\tvm->pid = proc_selfpid();
+          \tproc_selfname(vm->proc, sizeof(vm->proc));
+          \tvm->schedClass = mapple_gpu_sched_class(vm->proc);""",
+              """\tvm->pid = proc_selfpid();
+          \tproc_selfname(vm->proc, sizeof(vm->proc));
+          \tIOLog("GPU: VM created for %s[%d]\\n", vm->proc, vm->pid);
+          \tvm->schedClass = mapple_gpu_sched_class(vm->proc);""")
+
+          rep("""\tuint64_t t0 = mach_absolute_time(), cacheNs = 0, cacheBytes = 0;
+          \tOSArray *ownDeps = NULL;""",
+              """\t{
+          \t\tstatic uint32_t diag;
+          \t\tif (diag < 8) {
+          \t\t\tdiag++;
+          \t\t\tIOLog("GPU: submit %u from %s[%d] jc 0x%llx\\n", diag, vm->proc, vm->pid, jc);
+          \t\t}
+          \t}
+          \tuint64_t t0 = mach_absolute_time(), cacheNs = 0, cacheBytes = 0;
+          \tOSArray *ownDeps = NULL;""")
+
+          rep("""\tMappleGPUAccelerator *self = OSDynamicCast(MappleGPUAccelerator, owner);
+          \tif (self == NULL) {
+          \t\treturn;
+          \t}
+          \tuint64_t now = mach_absolute_time();
+          \tuint64_t busy = self->fBusyTotal""",
+              """\tMappleGPUAccelerator *self = OSDynamicCast(MappleGPUAccelerator, owner);
+          \tif (self == NULL) {
+          \t\treturn;
+          \t}
+          \t{
+          \t\tstatic uint32_t diagTicks;
+          \t\tdiagTicks++;
+          \t\tif (diagTicks % 3 == 0) {
+          \t\t\tIOLog("GPU: alive %u s, powered %d, clk %u MHz, faults job %llu mmu %llu gpu %llu, timeouts %llu, resets %llu, live jobs %llu\\n",
+          \t\t\t    diagTicks, self->fPowered ? 1 : 0, gMappleGPUMHz, self->fJobFaults, self->fMmuFaults,
+          \t\t\t    self->fGpuFaults, self->fTimeouts, self->fResets, self->fJobsLive);
+          \t\t}
+          \t}
+          \tuint64_t now = mach_absolute_time();
+          \tuint64_t busy = self->fBusyTotal""")
+
           p.write_text(s)
           print("MappleGPU.cpp: adapted for MT6768 (Mali-G52 MC2)")
           PYEOF_GPU
           python3 "$GITHUB_WORKSPACE/patch_gpu_mt6768.py" open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MappleGPU.cpp
           grep -n 'gMfgDom\|CK_CFG_UPDATE_MFG\|PLL_MFG_CON0   ' open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MappleGPU.cpp | head -8
+          grep -n 'GPU: alive\|opens a vgpu client\|VM created for' open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MappleGPU.cpp | head -8
       - name: Teach the 18.7 line's mkadt.py about merlinx (ADT)
         run: |
           cat > "$GITHUB_WORKSPACE/patch_mkadt_merlinx.py" <<'PYEOF_MKADT'
