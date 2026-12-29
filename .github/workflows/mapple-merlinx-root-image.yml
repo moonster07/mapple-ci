@@ -74,7 +74,7 @@ jobs:
           	soc	mt6768
           	defconfig	merlinx_defconfig
           	maintainer	moonster07
-          	cmdline	mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=0 mp_usblink=3
+          	cmdline	mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 mp_ufsrw=1 mp_rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 mp_dataprotect=1 mp_sbx_sentinel=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=2 mp_usblink=3
           	adt	--merlinx
           	loader	-DXNU_SHIM=1 -DMENU_DEFAULT_XNU=1
           	payload_max	0x3fe0000
@@ -102,6 +102,22 @@ jobs:
             bash "$PWD/build/mapple/tools/mkiosroot-macos.sh" "$ipsw" "$OUTD/system.img" 16g merlinx "$OUTD/root"
           ls -lh "$OUTD/system.img"
           df -h /
+      - name: Mount and cleanly unmount the image so the HFS+ journal is empty
+        run: |
+          cd open-mapple
+          IMG=$PWD/out/target/product/merlinx/system.img
+          # The image leaves the build host with a dirty HFS+ journal (about 2 MB on the first build).
+          # macOS replays that journal on mount, and a clean unmount leaves the journal empty,
+          # so the phone mounts the root volume at once instead of replaying it over slow PIO eMMC.
+          dev=$(sudo hdiutil attach -nomount -nobrowse -imagekey diskimage-class=CRawDiskImage "$IMG" | awk 'NR==1{print $1}')
+          echo "attached $dev"
+          sudo mkdir -p /tmp/cleanroot
+          sudo mount_hfs -o nobrowse "$dev" /tmp/cleanroot
+          ls /tmp/cleanroot | head -5
+          sudo umount /tmp/cleanroot
+          sudo hdiutil detach -force "$dev"
+          sync
+          echo "journal replayed and volume unmounted cleanly"
       - name: Make the sparse fastboot image (root.img + root.ranges) and free the big files
         run: |
           cd open-mapple
