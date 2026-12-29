@@ -766,27 +766,31 @@ jobs:
           python3 "$GITHUB_WORKSPACE/patch_gpu_mt6768.py" open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MappleGPU.cpp
           grep -n 'gMfgDom\|CK_CFG_UPDATE_MFG\|PLL_MFG_CON0   ' open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MappleGPU.cpp | head -8
           grep -n 'GPU: alive\|opens a vgpu client\|VM created for' open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MappleGPU.cpp | head -8
-      - name: Add boot stage trace markers (BOOT lines) to MTKPwrap and bsd_init
+      - name: Add boot stage trace markers (BOOT lines) to MTKPwrap, bsd_init and HFS+ mount/journal
         run: |
           cat > "$GITHUB_WORKSPACE/patch_boot_trace.py" <<'PYEOF_BOOT'
           #!/usr/bin/env python3
-          """Add short BOOT: markers to MTKPwrap::start and bsd_init/bsdinit_task/load_init_program.
+          """Add short BOOT: markers to MTKPwrap::start, bsd_init/bsdinit_task/load_init_program,
+          HFS+ journal replay and HFS+ mount stages.
 
           Tells where the boot thread stops on the screen console. Idempotent.
-          Usage: patch_boot_trace.py <MTKPwrap.cpp> <bsd_init.c> <kern_exec.c>
+          Usage: patch_boot_trace.py <MTKPwrap.cpp> <bsd_init.c> <kern_exec.c> \
+                     [<hfs_journal.c> <hfs_vfsops.c> <hfs_vfsutils.c>]
           """
           import pathlib, sys
 
-          pwrap = pathlib.Path(sys.argv[1])
-          bsd = pathlib.Path(sys.argv[2])
-          exec = pathlib.Path(sys.argv[3])
+          paths = sys.argv[1:]
+          pwrap, bsd, kexec = map(pathlib.Path, paths[:3])
+          jnl = pathlib.Path(paths[3]) if len(paths) > 3 else None
+          vfsops = pathlib.Path(paths[4]) if len(paths) > 4 else None
+          vfsutils = pathlib.Path(paths[5]) if len(paths) > 5 else None
 
           MARK = "BOOT: "
 
 
-          def patch(path, reps, mark_str, fn="IOLog"):
+          def patch(path, reps, mark_str=None, fn="IOLog"):
               s = path.read_text()
-              if mark_str in s:
+              if MARK in s:
                   print(path, ": already traced")
                   return
               for old, new in reps:
@@ -851,14 +855,84 @@ jobs:
                "#if CONFIG_XNUPOST\n"),
           ], MARK, "printf")
 
-          patch(exec, [
+          patch(kexec, [
               ("\tmach_vm_offset_t scratch_addr = 0;\n\tmach_vm_size_t map_page_size = vm_map_page_size(map);\n",
                "\tmach_vm_offset_t scratch_addr = 0;\n\tmach_vm_size_t map_page_size = vm_map_page_size(map);\n"
                "\tIOLog(\"BOOT: load_init_program enter\\n\");\n"),
           ], MARK, "printf")
+
+          if jnl is not None:
+              patch(jnl, [
+                  ("\t// Replay the coalesced entries in the co-buf\n\tfor(i = 0; i < num_full; i++) {\n"
+                   "\t\tsize_t size = co_buf[i].block_size;\n"
+                   "\t\toff_t jnl_offset = (off_t) co_buf[i].jnl_offset;\n"
+                   "\t\toff_t number = co_buf[i].block_num;\n",
+                   "\tprintf(\"BOOT: jnl scan done, %d buckets\\n\", num_full);\n"
+                   "\t// Replay the coalesced entries in the co-buf\n\tfor(i = 0; i < num_full; i++) {\n"
+                   "\t\tsize_t size = co_buf[i].block_size;\n"
+                   "\t\toff_t jnl_offset = (off_t) co_buf[i].jnl_offset;\n"
+                   "\t\toff_t number = co_buf[i].block_num;\n"
+                   "\t\tif ((i & 7) == 0) {\n"
+                   "\t\t\tprintf(\"BOOT: jnl blk %d/%d fs 0x%llx\\n\", i, num_full, (long long)number);\n"
+                   "\t\t}\n"),
+                  ("\t// done replaying; update jnl header\n\tif (write_journal_header(jnl, 1, jnl->jhdr->sequence_num) != 0) {\n"
+                   "\t\tgoto bad_replay;\n\t}\n\n"
+                   "\tprintf(\"jnl: %s: journal replay done.\\n\", jnl->jdev_name);\n",
+                   "\tprintf(\"BOOT: jnl replay loop done, %d buckets\\n\", num_full);\n"
+                   "\t// done replaying; update jnl header\n\tif (write_journal_header(jnl, 1, jnl->jhdr->sequence_num) != 0) {\n"
+                   "\t\tgoto bad_replay;\n\t}\n\n"
+                   "\tprintf(\"BOOT: jnl header written\\n\");\n"
+                   "\tprintf(\"jnl: %s: journal replay done.\\n\", jnl->jdev_name);\n"),
+              ], MARK)
+
+          if vfsops is not None:
+              patch(vfsops, [
+                  ("\t\t\tif ((retval = hfs_early_journal_init(hfsmp, vhp, args, embeddedOffset, mdb_offset, mdbp, cred)) == 0) {\n"
+                   "\t\t\t\tif (mp)\n\t\t\t\t\tvfs_setflags(mp, (u_int64_t)((unsigned int)MNT_JOURNALED));\n"
+                   "\t\t\t} else {\n",
+                   "\t\t\tif ((retval = hfs_early_journal_init(hfsmp, vhp, args, embeddedOffset, mdb_offset, mdbp, cred)) == 0) {\n"
+                   "\t\t\t\tprintf(\"BOOT: hfs early journal init ok\\n\");\n"
+                   "\t\t\t\tif (mp)\n\t\t\t\t\tvfs_setflags(mp, (u_int64_t)((unsigned int)MNT_JOURNALED));\n"
+                   "\t\t\t} else {\n\t\t\t\tprintf(\"BOOT: hfs early journal init ret %d\\n\", retval);\n"),
+                  ("\t\tretval = hfs_MountHFSPlusVolume(hfsmp, vhp, embeddedOffset, disksize, p, args, cred);\n"
+                   "\t\t/*\n\t\t * If the backend didn't like our physical blocksize\n",
+                   "\t\tprintf(\"BOOT: hfs MountHFSPlusVolume enter\\n\");\n"
+                   "\t\tretval = hfs_MountHFSPlusVolume(hfsmp, vhp, embeddedOffset, disksize, p, args, cred);\n"
+                   "\t\tprintf(\"BOOT: hfs MountHFSPlusVolume ret %d\\n\", retval);\n"
+                   "\t\t/*\n\t\t * If the backend didn't like our physical blocksize\n"),
+                  ("\tif (ronly == 0) {\n\t\t(void) hfs_flushvolumeheader(hfsmp, HFS_FVH_WAIT);\n\t}\n"
+                   "\thfs_free_data(mdbp, kMDBSize);\n\treturn (0);\n",
+                   "\tprintf(\"BOOT: hfs_mountfs success\\n\");\n"
+                   "\tif (ronly == 0) {\n\t\t(void) hfs_flushvolumeheader(hfsmp, HFS_FVH_WAIT);\n\t}\n"
+                   "\thfs_free_data(mdbp, kMDBSize);\n\treturn (0);\n"),
+              ], MARK)
+
+          if vfsutils is not None:
+              patch(vfsutils, [
+                  ("\tretval = hfs_ValidateHFSPlusVolumeHeader(hfsmp, vhp);\n\tif (retval)\n\t\treturn retval;\n",
+                   "\tprintf(\"BOOT: hfs volume header check\\n\");\n"
+                   "\tretval = hfs_ValidateHFSPlusVolumeHeader(hfsmp, vhp);\n\tif (retval)\n\t\treturn retval;\n"
+                   "\tprintf(\"BOOT: hfs volume header ok\\n\");\n"),
+                  ("\tretval = cat_idlookup(hfsmp, kHFSRootFolderID, 0, 0, &cndesc, &cnattr, NULL);\n",
+                   "\tprintf(\"BOOT: hfs root lookup\\n\");\n"
+                   "\tretval = cat_idlookup(hfsmp, kHFSRootFolderID, 0, 0, &cndesc, &cnattr, NULL);\n"),
+                  ("\tcat_releasedesc(&cndesc);\n\t\n",
+                   "\tcat_releasedesc(&cndesc);\n\tprintf(\"BOOT: hfs root lookup ok\\n\");\n\t\n"),
+                  ("\tif (async_bitmap_scan) {\n\t\tthread_t allocator_scanner;\n",
+                   "\tprintf(\"BOOT: hfs bitmap scan enter\\n\");\n"
+                   "\tif (async_bitmap_scan) {\n\t\tthread_t allocator_scanner;\n"),
+                  ("\n\t/* mark the volume dirty (clear clean unmount bit) */\n",
+                   "\n\tprintf(\"BOOT: hfs bitmap scan done\\n\");\n"
+                   "\t/* mark the volume dirty (clear clean unmount bit) */\n"),
+                  ("\t/* Enable extent-based extended attributes by default */\n"
+                   "\thfsmp->hfs_flags |= HFS_XATTR_EXTENTS;\n\n\treturn (0);\n",
+                   "\t/* Enable extent-based extended attributes by default */\n"
+                   "\thfsmp->hfs_flags |= HFS_XATTR_EXTENTS;\n\n"
+                   "\tprintf(\"BOOT: hfs MountHFSPlusVolume ok\\n\");\n\treturn (0);\n"),
+              ], MARK)
           PYEOF_BOOT
-          python3 "$GITHUB_WORKSPACE/patch_boot_trace.py" open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MTKPwrap.cpp open-mapple/kernel/mapple/bsd/kern/bsd_init.c open-mapple/kernel/mapple/bsd/kern/kern_exec.c
-          grep -n 'BOOT: ' open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MTKPwrap.cpp open-mapple/kernel/mapple/bsd/kern/bsd_init.c open-mapple/kernel/mapple/bsd/kern/kern_exec.c | head -30
+          python3 "$GITHUB_WORKSPACE/patch_boot_trace.py" open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MTKPwrap.cpp open-mapple/kernel/mapple/bsd/kern/bsd_init.c open-mapple/kernel/mapple/bsd/kern/kern_exec.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_journal.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_vfsops.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_vfsutils.c
+          grep -n 'BOOT: ' open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MTKPwrap.cpp open-mapple/kernel/mapple/bsd/kern/bsd_init.c open-mapple/kernel/mapple/bsd/kern/kern_exec.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_journal.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_vfsops.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_vfsutils.c | head -60
       - name: Teach the 18.7 line's mkadt.py about merlinx (ADT)
         run: |
           cat > "$GITHUB_WORKSPACE/patch_mkadt_merlinx.py" <<'PYEOF_MKADT'
