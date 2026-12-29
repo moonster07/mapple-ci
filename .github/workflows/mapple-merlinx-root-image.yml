@@ -1,6 +1,7 @@
 # Build the Open Mapple root image for the Xiaomi Redmi Note 9 (merlinx): the iPadOS 18.7.10 root
 # as an HFS+ volume of 16 GB, packed as an Android sparse image for `fastboot flash userdata root.img`.
-# Run it with "Run workflow" in the Actions tab. No kernel, Xcode or KDK is used here.
+# Run it with "Run workflow" in the Actions tab. No kernel or KDK is used here; Xcode builds the phone tools
+# and the Mali Metal driver that go into out/root.
 # The boot.img from the kernel workflow is separate: flash it too (fastboot flash boot boot.img).
 name: mapple-merlinx-root-image
 
@@ -10,7 +11,7 @@ on:
 jobs:
   root:
     runs-on: macos-15
-    timeout-minutes: 240
+    timeout-minutes: 300
     steps:
       - name: Free disk space and pick Xcode 16.2 (mka asks for it at start; nothing here builds with it)
         run: |
@@ -49,18 +50,22 @@ jobs:
           install -m 0755 /tmp/ipsw "$HOME/bin/ipsw"
           "$HOME/bin/ipsw" version
           # mkiosroot-macos.sh copies files with GNU rsync (it reads through macOS's APFS driver and keeps no BSD flags/xattrs)
-          brew install rsync
+          brew install rsync llvm spirv-llvm-translator spirv-tools zstd pkgconf cmake
           /opt/homebrew/bin/rsync --version | head -1
-      - name: Sync Open Mapple's iPadOS 18.7 line (build tools, vendor config and userland tools only)
+      - name: Sync Open Mapple's iPadOS 18.7 line (build tools, vendor config, userland tools and Mali GPU driver)
         run: |
           mkdir open-mapple && cd open-mapple
           repo init -u https://github.com/open-mapple/manifest -b ipados-18.7-xnu11215 --depth=1 --no-clone-bundle
-          # mapple/userland has tools/launchd-add.py, which root-tweaks.py imports
+          # mapple/userland has tools/launchd-add.py, which root-tweaks.py imports, and the phone tools (mappled,
+          # mapple-captured, mapple-nanoregistry, logcap); mapple/gpu/mali is the Metal driver (MappleMTLDriver.bundle).
           repo sync -c --no-tags -j4 build/mapple vendor/mapple mapple/userland
+          repo sync -c --no-tags -j4 mapple/gpu/mali
           ls -la mapple/userland/tools/launchd-add.py
+          ls -la mapple/gpu/mali/mesa/build.sh
           ls -la build/mapple/tools
           grep -n 'root_ipsw' vendor/mapple/config/common.conf
-          # Phone apps are not built here: drop the Xcode 27.3 pin so mka does not ask for it.
+          # The Mapple manager app (Xcode 27.3) is not built here: drop the pin so mka builds the phone tools and
+          # the Metal driver with Xcode 16.2.
           sed -i '' '/^phone_xcode[[:space:]]/d' vendor/mapple/config/common.conf || true
           grep -n 'phone_xcode' vendor/mapple/config/common.conf || echo 'phone_xcode pin removed'
       - name: Write the merlinx device.conf
@@ -80,9 +85,25 @@ jobs:
           	payload_max	0x3fe0000
           	root_size	16g
           	light_ui	1
+          	gpu	mali
+          	static_wallpapers	1
           EOF_MERLINX_CONF
           cat -et device/xiaomi/merlinx/device.conf | head -4
-      - name: Download and decrypt the root images (iPadOS 18.7.10 IPSW, 7.9 GB, plus the keyboard-layout image)
+      - name: Build the Mapple phone tools and Metal driver into out/root (mka stages them there for the image)
+        run: |
+          cd open-mapple
+          . build/envsetup.sh
+          lunch mapple_merlinx-userdebug
+          # CAPD=0: mapple-captured (the torch stand-in, no camera), so SpringBoard does not wait on capture services.
+          mka userland CAPD=0
+          mka gpu
+          OUTD=$PWD/out/target/product/merlinx
+          ls -la "$OUTD/root/usr/libexec" "$OUTD/root/usr/lib/mapple" "$OUTD/root/System/Library/Extensions"
+          # The staged files stay in out/root; the big build trees go now to keep disk space for the IPSW.
+          rm -rf "$OUTD/obj/gpu" "$OUTD/obj/userland" "$OUTD/obj/camera" "$OUTD/obj/openh264" "$OUTD/obj/kvazaar"
+          rm -f out/dl/mesa-*.tar.xz out/dl/openh264-*.tar.gz
+          df -h /
+      - name: Download and decrypt the root images and stage the keyboard layouts (iPadOS 18.7.10 IPSW, 7.9 GB)
         run: |
           cd open-mapple
           . build/envsetup.sh
