@@ -775,7 +775,7 @@ jobs:
 
           Tells where the boot thread stops on the screen console. Idempotent.
           Usage: patch_boot_trace.py <MTKPwrap.cpp> <bsd_init.c> <kern_exec.c> \
-                     [<hfs_journal.c> <hfs_vfsops.c> <hfs_vfsutils.c>]
+                     [<hfs_journal.c> <hfs_vfsops.c> <hfs_vfsutils.c> <hfs_hotfiles.c>]
           """
           import pathlib, sys
 
@@ -784,6 +784,7 @@ jobs:
           jnl = pathlib.Path(paths[3]) if len(paths) > 3 else None
           vfsops = pathlib.Path(paths[4]) if len(paths) > 4 else None
           vfsutils = pathlib.Path(paths[5]) if len(paths) > 5 else None
+          hotfiles = pathlib.Path(paths[6]) if len(paths) > 6 else None
 
           MARK = "BOOT: "
 
@@ -930,9 +931,105 @@ jobs:
                    "\thfsmp->hfs_flags |= HFS_XATTR_EXTENTS;\n\n"
                    "\tprintf(\"BOOT: hfs MountHFSPlusVolume ok\\n\");\n\treturn (0);\n"),
               ], MARK)
+
+          if hotfiles is not None:
+              patch(hotfiles, [
+                  ("\tprintf(\"hfs: created HFBT on %s\\n\", HFSTOVCB(hfsmp)->vcbVN);\n\n"
+                   "\tif (VTOF(vp)->ff_size < nodesize) {\n",
+                   "\tprintf(\"hfs: created HFBT on %s\\n\", HFSTOVCB(hfsmp)->vcbVN);\n"
+                   "\tprintf(\"BOOT: hfbt start\\n\");\n\n"
+                   "\tif (VTOF(vp)->ff_size < nodesize) {\n"),
+                  ("\t\tvnode_setnoflush(vp);\n"
+                   "\t\terror = hfs_truncate(vp, (off_t)filesize, IO_NDELAY, 0, ctx);\n"
+                   "\t\tif (error) {\n",
+                   "\t\tvnode_setnoflush(vp);\n"
+                   "\t\tprintf(\"BOOT: hfbt truncate enter\\n\");\n"
+                   "\t\terror = hfs_truncate(vp, (off_t)filesize, IO_NDELAY, 0, ctx);\n"
+                   "\t\tprintf(\"BOOT: hfbt truncate ret %d\\n\", error);\n"
+                   "\t\tif (error) {\n"),
+                  ("\t\t\tuio_free(auio);\n"
+                   "\t\t}\n"
+                   "\t\thfs_free_data(buffer, nodesize);\n"
+                   "\t}\n"
+                   "out:\n"
+                   "\thfs_end_transaction(hfsmp);\n",
+                   "\t\t\tuio_free(auio);\n"
+                   "\t\t\tprintf(\"BOOT: hfbt write ret %d\\n\", error);\n"
+                   "\t\t}\n"
+                   "\t\thfs_free_data(buffer, nodesize);\n"
+                   "\t}\n"
+                   "\tprintf(\"BOOT: hfbt create end tx\\n\");\n"
+                   "out:\n"
+                   "\thfs_end_transaction(hfsmp);\n"
+                   "\tprintf(\"BOOT: hfbt create done %d\\n\", error);\n"),
+                  ("\thfs_end_transaction (hfsmp);\n\tstarted_tr = 0;\n",
+                   "\thfs_end_transaction (hfsmp);\n\tstarted_tr = 0;\n"
+                   "\tprintf(\"BOOT: hfbt recording end tx2\\n\");\n"),
+                  ("\thfs_flush (hfsmp, HFS_FLUSH_FULL);\n\n"
+                   "\t/* now re-start a new transaction */\n",
+                   "\tprintf(\"BOOT: hfbt flush enter\\n\");\n"
+                   "\thfs_flush (hfsmp, HFS_FLUSH_FULL);\n"
+                   "\tprintf(\"BOOT: hfbt flush done\\n\");\n\n"
+                   "\t/* now re-start a new transaction */\n"),
+                  ("\tif (hfs_start_transaction (hfsmp) != 0) {\n"
+                   "\t\tlck_mtx_unlock (&hfsmp->hfc_mutex);\n"
+                   "\t\treturn EINVAL;\n"
+                   "\t}\n"
+                   "\tstarted_tr = 1;\n\n"
+                   "\t/*\n"
+                   "\t * Open the Hot File B-tree file for writing.\n"
+                   "\t */\n",
+                   "\tprintf(\"BOOT: hfbt recording restart tx\\n\");\n"
+                   "\tif (hfs_start_transaction (hfsmp) != 0) {\n"
+                   "\t\tlck_mtx_unlock (&hfsmp->hfc_mutex);\n"
+                   "\t\treturn EINVAL;\n"
+                   "\t}\n"
+                   "\tstarted_tr = 1;\n\n"
+                   "\t/*\n"
+                   "\t * Open the Hot File B-tree file for writing.\n"
+                   "\t */\n"),
+                  ("\terror = hfc_btree_open(hfsmp, &hfsmp->hfc_filevp);\n"
+                   "\tif (error) {\n"
+                   "#if HFC_VERBOSE\n"
+                   "\t\tprintf(\"hfs: Error %d opening hot file b-tree on %s \\n\", error, hfsmp->vcbVN);\n"
+                   "#endif\n"
+                   "\t\tgoto recording_init_out;\n"
+                   "\t}\n\n"
+                   "\t/*\n"
+                   "\t * This function performs work similar to namei; we must NOT hold the catalog lock while\n"
+                   "\t * calling it. This will decorate catalog records as being pinning candidates. (no hotfiles work)\n"
+                   "\t */\n"
+                   "\thfs_setup_default_cf_hotfiles(hfsmp);\n",
+                   "\terror = hfc_btree_open(hfsmp, &hfsmp->hfc_filevp);\n"
+                   "\tprintf(\"BOOT: hfbt open ret %d\\n\", error);\n"
+                   "\tif (error) {\n"
+                   "#if HFC_VERBOSE\n"
+                   "\t\tprintf(\"hfs: Error %d opening hot file b-tree on %s \\n\", error, hfsmp->vcbVN);\n"
+                   "#endif\n"
+                   "\t\tgoto recording_init_out;\n"
+                   "\t}\n\n"
+                   "\t/*\n"
+                   "\t * This function performs work similar to namei; we must NOT hold the catalog lock while\n"
+                   "\t * calling it. This will decorate catalog records as being pinning candidates. (no hotfiles work)\n"
+                   "\t */\n"
+                   "\thfs_setup_default_cf_hotfiles(hfsmp);\n"
+                   "\tprintf(\"BOOT: hfbt default pin done\\n\");\n"),
+                  ("\t\tfilep = (HFSPlusCatalogFile *)datap;\n"
+                   "\t\tfilecount++;\n",
+                   "\t\tfilep = (HFSPlusCatalogFile *)datap;\n"
+                   "\t\tfilecount++;\n"
+                   "\t\tif ((filecount & 0x3ff) == 0) {\n"
+                   "\t\t\tprintf(\"BOOT: hfbt scan %d files\\n\", filecount);\n"
+                   "\t\t}\n"),
+                  ("\t} // end catalog iteration loop\n\n"
+                   "\tsave_btree_user_info(hfsmp);\n",
+                   "\t} // end catalog iteration loop\n"
+                   "\tprintf(\"BOOT: hfbt scan done, %d files, %d inserted\\n\", filecount, inserted);\n\n"
+                   "\tsave_btree_user_info(hfsmp);\n"),
+              ], MARK)
           PYEOF_BOOT
-          python3 "$GITHUB_WORKSPACE/patch_boot_trace.py" open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MTKPwrap.cpp open-mapple/kernel/mapple/bsd/kern/bsd_init.c open-mapple/kernel/mapple/bsd/kern/kern_exec.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_journal.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_vfsops.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_vfsutils.c
-          grep -n 'BOOT: ' open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MTKPwrap.cpp open-mapple/kernel/mapple/bsd/kern/bsd_init.c open-mapple/kernel/mapple/bsd/kern/kern_exec.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_journal.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_vfsops.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_vfsutils.c | head -60
+          python3 "$GITHUB_WORKSPACE/patch_boot_trace.py" open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MTKPwrap.cpp open-mapple/kernel/mapple/bsd/kern/bsd_init.c open-mapple/kernel/mapple/bsd/kern/kern_exec.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_journal.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_vfsops.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_vfsutils.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_hotfiles.c
+          grep -n 'BOOT: ' open-mapple/kernel/mediatek/common/iokit/Kernel/arm/MTKPwrap.cpp open-mapple/kernel/mapple/bsd/kern/bsd_init.c open-mapple/kernel/mapple/bsd/kern/kern_exec.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_journal.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_vfsops.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_vfsutils.c open-mapple/kernel/mapple/bsd/hfs_staged/core/hfs_hotfiles.c | head -60
       - name: Teach the 18.7 line's mkadt.py about merlinx (ADT)
         run: |
           cat > "$GITHUB_WORKSPACE/patch_mkadt_merlinx.py" <<'PYEOF_MKADT'
