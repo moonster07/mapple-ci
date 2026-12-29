@@ -749,11 +749,14 @@ jobs:
           \t\treturn;
           \t}
           \t{
-          \t\tstatic uint32_t diagTicks;
+          \t\tstatic uint32_t diagTicks, lastFaults;
+          \t\tuint32_t faults;
           \t\tdiagTicks++;
-          \t\tif (diagTicks % 10 == 0) {
-          \t\t\tIOLog("GPU: alive %u s, powered %d, clk %u MHz, faults job %llu mmu %llu gpu %llu, timeouts %llu, resets %llu, live jobs %llu\\n",
-          \t\t\t    diagTicks, self->fPowered ? 1 : 0, gMappleGPUMHz, self->fJobFaults, self->fMmuFaults,
+          \t\tfaults = (uint32_t)(self->fJobFaults + self->fMmuFaults + self->fGpuFaults + self->fTimeouts + self->fResets);
+          \t\tif (diagTicks % 300 == 0 || faults != lastFaults) {
+          \t\t\tlastFaults = faults;
+          \t\t\tIOLog("GPU: %us clk%u j%llu/%llu/%llu t%llu r%llu live%llu\\n",
+          \t\t\t    diagTicks, gMappleGPUMHz, self->fJobFaults, self->fMmuFaults,
           \t\t\t    self->fGpuFaults, self->fTimeouts, self->fResets, self->fJobsLive);
           \t\t}
           \t}
