@@ -1,0 +1,122 @@
+# Symbolicate the CRASH addresses printed on the Xiaomi Redmi Note 9 (merlinx) screen
+# against the iPadOS 18.7.10 dyld shared cache.
+# Run it with "Run workflow" and paste the CRASH lines from the phone screen in the
+# "crash" box (keep the line with "slide" and "mh", the pc/lr line and the bt line).
+# It downloads only the SystemOS DMG that holds the cache (about 1.4 GB), so it is
+# much faster than a kernel or root build. No phone or flash is needed.
+name: mapple-merlinx-symbolicate
+
+on:
+  workflow_dispatch:
+    inputs:
+      crash:
+        description: 'CRASH lines from the phone screen (with slide, mh, pc/lr and bt)'
+        required: true
+        type: string
+
+jobs:
+  symbolicate:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      IPSW_URL: https://updates.cdn-apple.com/2026WinterFCS/fullrestores/140-97955/A3F72236-89AD-47C5-8394-5E824079C175/iPad_10.2_18.7.10_22H374_Restore.ipsw
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          for a in /Applications/Xcode*.app; do
+            case "$a" in
+              /Applications/Xcode_16.2.app) ;;
+              *) sudo rm -rf "$a" ;;
+            esac
+          done
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* /Library/Developer/CoreSimulator/Images/* 2>/dev/null || true
+          sudo rm -rf "$HOME/Library/Developer/Xcode/DerivedData" "$HOME/Library/Developer/CoreSimulator" 2>/dev/null || true
+          df -h /
+      - name: Install ipsw
+        run: |
+          mkdir -p "$HOME/bin"
+          arch=$(uname -m)
+          case "$arch" in arm64) ipsw_arch=arm64 ;; *) ipsw_arch=x86_64 ;; esac
+          curl -fL --retry 3 -o /tmp/ipsw.tgz "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_${ipsw_arch}.tar.gz"
+          tar xzf /tmp/ipsw.tgz -C /tmp ipsw
+          install -m 0755 /tmp/ipsw "$HOME/bin/ipsw"
+          "$HOME/bin/ipsw" version
+      - name: Download and extract the dyld shared cache (SystemOS DMG only)
+        run: |
+          mkdir -p dsc
+          "$HOME/bin/ipsw" extract --remote --dyld --dyld-arch arm64e --no-color -o dsc "$IPSW_URL"
+          find dsc -name 'dyld_shared_cache_arm64e' -print
+          df -h /
+      - name: Symbolicate the pasted crash addresses
+        env:
+          CRASH: ${{ inputs.crash }}
+        run: |
+          python3 - <<'EOF'
+          import os, re, subprocess, sys
+
+          text = os.environ.get("CRASH", "")
+          if not text.strip():
+              sys.exit("no crash text: paste the CRASH lines in the workflow input")
+
+          def hexval(s):
+              return int(s, 16) if s.lower().startswith("0x") else int(s, 16)
+
+          slide = 0
+          m = re.search(r"\bslide\s+(0x[0-9a-fA-F]+)", text)
+          if m:
+              slide = hexval(m.group(1))
+          mh = 0
+          m = re.search(r"\bmh\s+(0x[0-9a-fA-F]+)", text)
+          if m:
+              mh = hexval(m.group(1))
+
+          addrs = []
+          for line in text.splitlines():
+              for m in re.finditer(r"\b(pc|lr)\s+(0x[0-9a-fA-F]+)", line):
+                  addrs.append(hexval(m.group(2)))
+              if re.search(r"\bbt\b", line):
+                  tail = line.split("bt", 1)[1]
+                  for tok in re.findall(r"0x[0-9a-fA-F]+", tail):
+                      addrs.append(hexval(tok))
+          if not addrs:
+              # no pc/lr/bt labels: take every long hex value except slide and mh
+              for tok in re.findall(r"0x[0-9a-fA-F]{6,}", text):
+                  v = hexval(tok)
+                  if v not in (slide, mh):
+                      addrs.append(v)
+          # unique, keep order
+          seen = set()
+          addrs = [a for a in addrs if not (a in seen or seen.add(a))]
+
+          dsc = None
+          for root, dirs, files in os.walk("dsc"):
+              if "dyld_shared_cache_arm64e" in files:
+                  dsc = os.path.join(root, "dyld_shared_cache_arm64e")
+                  break
+          if dsc is None:
+              sys.exit("dyld_shared_cache_arm64e not extracted under dsc/")
+
+          ipsw = os.path.expanduser("~/bin/ipsw")
+          print(f"slide=0x{slide:x} mh=0x{mh:x} cache={dsc} addresses={len(addrs)}")
+          for a in addrs:
+              extra = ""
+              if slide:
+                  extra += f" unslid=0x{a - slide:x}"
+              if mh and mh <= a < mh + 0x10000000:
+                  extra += f" main=mh+0x{a - mh:x}"
+              print(f"\n=== 0x{a:x}{extra}")
+              cmd = [ipsw, "dyld", "a2s", dsc, f"0x{a:x}", "-i", "--no-color"]
+              if slide:
+                  cmd += ["--slide", f"0x{slide:x}"]
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              out = (r.stdout or "").strip()
+              if r.returncode == 0 and out:
+                  for l in out.splitlines():
+                      print("  " + l)
+              else:
+                  err = (r.stderr or "").strip().splitlines()
+                  print("  not in the shared cache" + (f": {err[-1]}" if err else ""))
+                  if mh and mh <= a < mh + 0x10000000:
+                      print(f"  main binary (backboardd) address, offset 0x{a - mh:x} from mh")
+          EOF
