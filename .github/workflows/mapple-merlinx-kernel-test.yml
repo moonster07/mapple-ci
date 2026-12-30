@@ -273,6 +273,23 @@ jobs:
           p.write_text(s)
           print("mtk_scp.c: publish MappleSPU before the SCP gate")
 
+          # mtk_scp.c: quiet the SCP status lines (every second for 30 s, plus 5 s kicks). They cover the boot screen and hide
+          # what userspace (backboardd, SpringBoard) prints. Errors still print.
+          old = "\t\tprintf(\"scp: sensor %u %s (%u us, latency %u us)\\n\", type, on ? \"on\" : \"off\", period_us, latency_us);\n"
+          assert s.count(old) == 1, ("mtk_scp sensor on print", s.count(old))
+          s = s.replace(old, "", 1)
+          old = "\t\t\t\tprintf(\"scp: no records for 5 s, non-wakeup interrupt unmasked again: %d\\n\", unmask_nonwakeup());\n"
+          assert s.count(old) == 1, ("mtk_scp quiet print", s.count(old))
+          s = s.replace(old, "\t\t\t\t(void)unmask_nonwakeup();\n", 1)
+          old = "\t\t\t\tprintf(\"scp: ring given again: %s\\n\", sh_request(m) ? \"taken\" : \"refused\");\n"
+          assert s.count(old) == 1, ("mtk_scp ring print", s.count(old))
+          s = s.replace(old, "\t\t\t\t(void)sh_request(m);\n", 1)
+          old = "\t\t\tprintf(\"scp: %u s: ring rp"
+          assert s.count(old) == 1, ("mtk_scp status print", s.count(old))
+          s = s.replace(old, "\t\t\tif (0) printf(\"scp: %u s: ring rp", 1)
+          p.write_text(s)
+          print("mtk_scp.c: SCP status prints silenced")
+
           # early screen console: merlinx's LK framebuffer (0x7cdb0000, 1080x2340, pitch 4352)
           p = MP / "osfmk/arm64/early_console.h"
           s = p.read_text()
