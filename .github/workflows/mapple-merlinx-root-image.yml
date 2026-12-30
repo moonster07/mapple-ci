@@ -134,6 +134,10 @@ jobs:
           echo "attached $dev"
           sudo mkdir -p /tmp/cleanroot
           sudo mount_hfs -o nobrowse "$dev" /tmp/cleanroot
+          # Turn off HFS+ hotfiles on the root. Their setup does a full journal flush during the
+          # first root mount, and that flush hangs on the phone's polled eMMC write path.
+          sudo touch /tmp/cleanroot/.hotfile-suspend
+          ls -la /tmp/cleanroot/.hotfile-suspend
           ls /tmp/cleanroot | head -5
           sudo umount /tmp/cleanroot
           sudo hdiutil detach -force "$dev"
