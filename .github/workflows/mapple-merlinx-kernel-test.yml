@@ -937,6 +937,13 @@ jobs:
 
           if hotfiles is not None:
               patch(hotfiles, [
+                  ("\t/* We grab the HFC mutex even though we're not fully mounted yet, just for orderliness */\n"
+                   "\tlck_mtx_lock (&hfsmp->hfc_mutex);\n",
+                   "\t/* Open Mapple merlinx: the hotfile setup does a full journal flush during root\n"
+                   "\t * mount, and that hangs on the polled eMMC write path. Skip hotfiles on the root. */\n"
+                   "\tprintf(\"BOOT: hotfiles disabled for merlinx\\n\");\n"
+                   "\thfsmp->hfc_stage = HFC_DISABLED;\n"
+                   "\treturn (EPERM);\n"),
                   ("\tprintf(\"hfs: created HFBT on %s\\n\", HFSTOVCB(hfsmp)->vcbVN);\n\n"
                    "\tif (VTOF(vp)->ff_size < nodesize) {\n",
                    "\tprintf(\"hfs: created HFBT on %s\\n\", HFSTOVCB(hfsmp)->vcbVN);\n"
