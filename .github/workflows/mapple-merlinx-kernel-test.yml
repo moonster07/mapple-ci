@@ -65,7 +65,7 @@ jobs:
           	defconfig	merlinx_defconfig
           	maintainer	moonster07
           	# mp_gpu=2: power the Mali-G52 on at boot and publish it (MappleGPU.cpp adapted to MT6768); mp_cpufreq/mp_therm still have MT6781 values.
-          	cmdline	mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 mp_ufsrw=1 mp_rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 mp_dataprotect=1 mp_sbx_sentinel=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=2 mp_usblink=3
+          	cmdline	mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 mp_ufsrw=1 mp_rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 mp_dataprotect=1 mp_sbx_sentinel=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=2 mp_usblink=3 mp_sensor_steps=4 mp_fb_blcal=1
           	adt	--merlinx
           	loader	-DXNU_SHIM=1 -DMENU_DEFAULT_XNU=1
           	payload_max	0x3fe0000
@@ -222,7 +222,7 @@ jobs:
 
           /* What this phone ships with; anything on the boot line overrides it (pexpert/gen/bootargs.c). */
           #define MAPPLE_BOARD_BOOT_ARGS \
-          	"mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 mp_ufsrw=1 mp_rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 mp_dataprotect=1 mp_sbx_sentinel=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=2 mp_usblink=3"
+          	"mp_bootlog=1 mp_touch=0 mp_conlog=0 mp_fb_noconsole=1 mp_ufsrw=1 mp_rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1 mp_dataprotect=1 mp_sbx_sentinel=1 cpus=8 mp_cpufreq=0 mp_therm=0 mp_gauge=1 mp_gpu=2 mp_usblink=3 mp_sensor_steps=4 mp_fb_blcal=1"
 
           #endif  /* ARM64_BOARD_CONFIG_MT6768 */
           """)
@@ -257,6 +257,21 @@ jobs:
               assert m, "MT6781 define not found"
               h.write_text(s[:m.end()] + "#define MAPPLE_MEDIATEK            1\n" + s[m.end():])
               print("MT6781.h: MAPPLE_MEDIATEK")
+
+          # mtk_scp.c: publish the MappleSPU HID services (ambient light for CoreBrightness) before the SCP
+          # sanity gate, and also when the SCP map fails: merlinx starts with default sensor values.
+          p = CM / "bsd/dev/mtk_scp.c"
+          s = p.read_text()
+          old = "\tprintf(\"scp: mp_sensor_steps=%u\\n\", steps);\n\tif (steps == 0 || !mt6781_scp_map()) {\n\t\treturn;\n\t}\n"
+          new = "\tprintf(\"scp: mp_sensor_steps=%u\\n\", steps);\n\tif (steps == 0) {\n\t\treturn;\n\t}\n\tif (!mt6781_scp_map()) {\n\t\tif (steps >= 3) {\n\t\t\tmapple_spu_start(steps);\n\t\t}\n\t\treturn;\n\t}\n"
+          assert s.count(old) == 1, ("mtk_scp start gate", s.count(old))
+          s = s.replace(old, new, 1)
+          old = "\tif (!sane || ring == NULL || mt6781_scp_cfg(0) != 0) {\n\t\tprintf(\"scp: not started (%s)\\n\", !sane ? \"LK's region info missing or outside the memory holes\" :\n\t\t    ring == NULL ? \"no ring\" : \"already running\");\n\t\tgoto out;\n\t}\n\tif (steps >= 3) {\n\t\t/* the services before the hub: MobileGestalt caches \"ambient-light-sensor\" from whether one exists when it\n\t\t * first looks; what they ask for waits for the hub */\n\t\tmapple_spu_start(steps);\n\t}\n"
+          new = "\tif (steps >= 3) {\n\t\t/* the services before the hub: MobileGestalt caches \"ambient-light-sensor\" from whether one exists when it\n\t\t * first looks; what they ask for waits for the hub */\n\t\tmapple_spu_start(steps);\n\t}\n\tif (!sane || ring == NULL || mt6781_scp_cfg(0) != 0) {\n\t\tprintf(\"scp: not started (%s)\\n\", !sane ? \"LK's region info missing or outside the memory holes\" :\n\t\t    ring == NULL ? \"no ring\" : \"already running\");\n\t\tgoto out;\n\t}\n"
+          assert s.count(old) == 1, ("mtk_scp worker gate", s.count(old))
+          s = s.replace(old, new, 1)
+          p.write_text(s)
+          print("mtk_scp.c: publish MappleSPU before the SCP gate")
 
           # early screen console: merlinx's LK framebuffer (0x7cdb0000, 1080x2340, pitch 4352)
           p = MP / "osfmk/arm64/early_console.h"
