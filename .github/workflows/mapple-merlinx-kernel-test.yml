@@ -386,6 +386,7 @@ jobs:
 
           public:
           	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+          	void run(void);
 
           protected:
           	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE { return OSString::withCString("NT36672A"); }
@@ -393,7 +394,6 @@ jobs:
           	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 0x3667; }
 
           private:
-          	void run(void);
           	void mapRegs(void);
           	void setupPins(void);
           	void pinMode(uint32_t pin, uint32_t mode);
