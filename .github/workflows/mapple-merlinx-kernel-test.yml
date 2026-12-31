@@ -2968,6 +2968,15 @@ jobs:
                    "\t\tgoto bad_replay;\n\t}\n\n"
                    "\tprintf(\"BOOT: jnl header written\\n\");\n"
                    "\tprintf(\"jnl: %s: journal replay done.\\n\", jnl->jdev_name);\n"),
+                  ("\t\t\t// do journal read, and set the phys. block \n\t\t\tret = read_journal_data(jnl, &jnl_offset, block_ptr, size);\n",
+                   "\t\t\tprintf(\"JNL: blk %d/%d fs 0x%llx size %u: read\\n\", i, num_full, (long long)number, (unsigned)size);\n"
+                   "\t\t\t// do journal read, and set the phys. block \n\t\t\tret = read_journal_data(jnl, &jnl_offset, block_ptr, size);\n"
+                   "\t\t\tprintf(\"JNL: blk %d: read ret %ld\\n\", i, (long)ret);\n"),
+                  ("\t\t\tif (update_fs_block(jnl, block_ptr, number, size) != 0) {\n\t\t\t\tgoto bad_replay;\n\t\t\t}\n",
+                   "\t\t\tprintf(\"JNL: blk %d: write\\n\", i);\n"
+                   "\t\t\tif (update_fs_block(jnl, block_ptr, number, size) != 0) {\n"
+                   "\t\t\t\tprintf(\"JNL: blk %d: write failed\\n\", i);\n\t\t\t\tgoto bad_replay;\n\t\t\t}\n"
+                   "\t\t\tprintf(\"JNL: blk %d: written\\n\", i);\n"),
               ], MARK)
 
           if vfsops is not None:
@@ -3606,9 +3615,16 @@ jobs:
           				    lba, ufs_rd(MSDC_FIFOCS), ufs_rd(SDC_STS));
           				return ETIMEDOUT;
           			}
+          			if ((spin & 0xfffff) == 0) {
+          				printf("EMMC: write wait at 0x%llx: spin %u fifo 0x%x\n", lba, spin, ufs_rd(MSDC_FIFOCS));
+          			}
           			tx = (ufs_rd(MSDC_FIFOCS) >> 16) & 0xff;
           		}
           		words = (128 - tx) / 4;
+          		if (words == 0) {
+          			printf("EMMC: write stuck at 0x%llx: tx %u fifo 0x%x\n", lba, tx, ufs_rd(MSDC_FIFOCS));
+          			return EIO;
+          		}
           		if (words > left) {
           			words = left;
           		}
@@ -3638,6 +3654,12 @@ jobs:
           	const uint8_t *src = (const uint8_t *)(su.dma + DMA_BOUNCE);
           	static bool first_written;
           	static bool write_failed;
+          	static uint32_t calls;
+
+          	calls++;
+          	if (calls <= 12 || (calls & 31) == 0) {
+          		printf("EMMC: wr call %u: %u blocks at 0x%llx\n", calls, count, lba);
+          	}
 
           	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
           	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
@@ -3661,6 +3683,9 @@ jobs:
           	if (!first_written && !write_failed) {
           		first_written = true;
           		printf("EMMC: first write ok: %u blocks at 0x%llx\n", count, lba);
+          	}
+          	if (calls <= 12) {
+          		printf("EMMC: wr call %u done\n", calls);
           	}
           	return 0;
           }
