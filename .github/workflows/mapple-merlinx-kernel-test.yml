@@ -2336,6 +2336,9 @@ jobs:
           PYEOF_NVT_FW
           grep -q 'NVT36672A.cpp' kernel/mediatek/common/iokit/conf/files.arm64.board || printf 'iokit/Kernel/arm/hid/NVT36672A.cpp                            optional iokitcpp
           ' >> kernel/mediatek/common/iokit/conf/files.arm64.board
+          git -C kernel/mediatek/common add -A
+          git -C kernel/mediatek/common add -f iokit/Kernel/arm/hid/NVT36672A.cpp iokit/Kernel/arm/hid/NVT36672A_fw.h
+          git -C kernel/mediatek/common ls-files iokit/Kernel/arm/hid/NVT36672A.cpp iokit/Kernel/arm/hid/NVT36672A_fw.h iokit/conf/files.arm64.board
           grep -n 'NVT36672A' kernel/mediatek/common/iokit/conf/files.arm64.board kernel/mediatek/common/iokit/Kernel/arm/hid/NVT36672A.cpp | head -5
       - name: Make the kernel start the Novatek touch driver (KernelConfigTables personality)
         run: |
@@ -3933,8 +3936,10 @@ jobs:
           lunch mapple_merlinx-userdebug
           echo "X15=$XCODE15_DEVELOPER_DIR X16=$XCODE16_DEVELOPER_DIR KDK=$KDKROOT"
           mka kernel || {
-            echo "===== mka kernel FAILED; last 120 lines of build.log ====="
-            tail -n 120 out/target/product/merlinx/obj/kernel/build.log
+            echo "===== mka kernel FAILED; compiler errors in build.log ====="
+            grep -nE ':[0-9]+:[0-9]+: (fatal )?error:|No such file or directory|No rule to make target|undefined symbol|duplicate symbol' out/target/product/merlinx/obj/kernel/build.log | head -40
+            echo "===== last 60 lines of build.log ====="
+            tail -n 60 out/target/product/merlinx/obj/kernel/build.log
             echo "===== end of build.log tail ====="
             exit 1
           }
