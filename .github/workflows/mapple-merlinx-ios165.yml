@@ -1,0 +1,164 @@
+# Builds the working iOS 16.5 port for the Xiaomi Redmi Note 9 (merlinx) on GitHub's Linux runner.
+# Source: https://github.com/Yousef13710/IOS-for-Merlinx (branch mtk, xnu-8796.121.2 + iOS 16.5 userland).
+# Changes against that repo (so the phone needs fastboot only, no TWRP and no repartitioning):
+#   - the kernel reads the system image from the phone's existing 'super' partition (not a new 'xnusys' one),
+#   - /private/var starts in RAM (boot arg no_ext2=1; no ext2 data partition needed).
+# Output artifacts:
+#   merlinx-ios165-boot    -> boot-ios.img
+#   merlinx-ios165-system  -> part000.simg ... (Android sparse slices of system.apfs)
+name: merlinx-ios165
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Get this repository (stock/boot.img)
+        uses: actions/checkout@v4
+
+      - name: Free disk space and show tools
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/lib/jvm /opt/hostedtoolcache /opt/microsoft /usr/local/share/powershell /usr/local/share/chromium /usr/local/lib/node_modules /usr/local/share/nvm
+          sudo apt-get clean
+          df -h /
+
+      - name: Host packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            build-essential git curl ca-certificates clang lld flex bison m4 perl patch \
+            python3 python3-venv python3-pip xz-utils tar unzip zip autoconf automake libtool-bin \
+            uuid-dev llvm meson ninja-build pkg-config libtinfo6 zlib1g-dev 7zip
+          clang --version | head -1
+          7z | head -2 || true
+
+      - name: Theos Linux toolchain and iPhoneOS 16.5 SDK
+        run: |
+          mkdir -p "$THEOS/toolchain/linux/iphone" "$THEOS/sdks"
+          mkdir -p /tmp/tc
+          curl -fL --retry 3 -s -o /tmp/tc/tc.tar.xz \
+            https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz
+          tar -xJf /tmp/tc/tc.tar.xz -C /tmp/tc
+          LD=$(find /tmp/tc -path '*/bin/ld' -type f -o -path '*/bin/ld' -type l | head -1)
+          test -n "$LD"
+          rm -rf "$THEOS/toolchain/linux/iphone"
+          mv "$(dirname "$(dirname "$LD")")" "$THEOS/toolchain/linux/iphone"
+          ls "$THEOS/toolchain/linux/iphone/bin" | head -40
+          test -x "$THEOS/toolchain/linux/iphone/bin/ldid"
+          git init -q sdks-tmp
+          git -C sdks-tmp remote add origin https://github.com/theos/sdks.git
+          git -C sdks-tmp sparse-checkout set iPhoneOS16.5.sdk
+          git -C sdks-tmp fetch -q --depth 1 --filter=blob:none origin HEAD
+          git -C sdks-tmp checkout -q FETCH_HEAD
+          mv sdks-tmp/iPhoneOS16.5.sdk "$THEOS/sdks/"
+          rm -rf sdks-tmp
+          test -d "$THEOS/sdks/iPhoneOS16.5.sdk/usr/include"
+
+      - name: Get IOS-for-Merlinx (mtk) and point the kernel at the existing 'super' partition
+        run: |
+          curl -fL --retry 3 -s -o /tmp/ym.tar.gz https://codeload.github.com/Yousef13710/IOS-for-Merlinx/tar.gz/refs/heads/mtk
+          rm -rf "$RUNNER_TEMP/ym"
+          mkdir -p "$RUNNER_TEMP/ym"
+          tar -xzf /tmp/ym.tar.gz -C "$RUNNER_TEMP/ym" --strip-components=1
+          cp stock/boot.img "$RUNNER_TEMP/ym/stock_boot.img"
+          python3 - "$RUNNER_TEMP/ym" <<'EOF'
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          p = root / "xnu/files/bsd/dev/redwood_emmc.c"
+          s = p.read_text()
+          old = '#define EMMC_PART        "xnusys"'
+          assert s.count(old) == 1, s.count(old)
+          p.write_text(s.replace(old, '#define EMMC_PART        "super"', 1))
+          p = root / "mtkloader/mtkloader.c"
+          s = p.read_text()
+          old = '#define SYSTEM_PART         "xnusys"'
+          assert s.count(old) == 1, s.count(old)
+          p.write_text(s.replace(old, '#define SYSTEM_PART         "super"', 1))
+          print("patched: EMMC_PART and SYSTEM_PART -> super")
+          EOF
+          ls -la "$RUNNER_TEMP/ym/stock_boot.img" "$RUNNER_TEMP/ym/xnu/files/bsd/dev/redwood_emmc.c"
+
+      - name: Fetch iOS 16.5 (20F66) files from Apple (about 7 GB download)
+        run: |
+          cd "$RUNNER_TEMP/ym"
+          bash ios165/fetch.sh
+          du -sh ios165
+
+      - name: Build the XNU kernel (xnu-8796.121.2)
+        run: |
+          cd "$RUNNER_TEMP/ym"
+          bash xnu/apply.sh
+          bash xnu-deps/setup.sh || { for f in xnu-deps/*.log; do echo "== $f"; tail -80 "$f"; done; exit 1; }
+          ./xnu-build.sh -j"$(nproc)" -k > build.log 2>&1 || echo "make exited with $? (expected at the end; see xnu/README.md)"
+          grep -E '(: error:|Undefined symbols|No rule to make target|fatal error)' build.log | tail -40 || true
+          K=xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837
+          ls -la "$K" "$K.unstripped"
+          tail -15 build.log
+
+      - name: Build Mesa Panfrost and softpipe for the Mali GPU
+        run: |
+          cd "$RUNNER_TEMP/ym"
+          DRIVERS="softpipe,panfrost" bash tools/mk-mesa.sh || { echo "== meson setup =="; tail -80 xnu-deps/build/mesa/meson-setup.log 2>/dev/null; echo "== ninja =="; tail -120 xnu-deps/build/mesa/ninja.log 2>/dev/null; exit 1; }
+          ls -la xnu-deps/build/mesa/out/
+
+      - name: Build userland (root.apfs and system.apfs, about 2.5 GB)
+        run: |
+          cd "$RUNNER_TEMP/ym/userland"
+          export DRIVERS="softpipe,panfrost" GL=1 WIFID=1 RC=rc.launchd.aks
+          export MORE_JOBS="com.apple.bluetoothd com.apple.BlueTool com.apple.tccd com.apple.mobile.keybagd com.apple.nanoregistryd com.apple.nanoprefsyncd com.apple.mediaserverd com.apple.medialibraryd com.apple.FileProvider com.apple.searchd com.apple.assetsd com.apple.mobile.lockdown com.apple.timed"
+          export OSLOG=""
+          export LDID="$THEOS/toolchain/linux/iphone/bin/ldid"
+          bash build.sh
+          ls -la root.apfs system.apfs
+
+      - name: Pack the boot image (boot-ios.img)
+        run: |
+          cd "$RUNNER_TEMP/ym"
+          K=xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837
+          python3 xnuloader/mkpayload.py -o payload.bin "kernel=$K" "loader=prebuilt/loader.efi" "ramdisk=userland/root.apfs"
+          bash mtkloader/build.sh -DXNU_CORES=8 -DXNU_VERBOSE=0 '-DXNU_EXTRA_ARGS="cpus=8 small_cores_after=0 buttons=2 mtk_cpufreq=3 a75_mhz=2000 a55_mhz=1800 mali=1 mali_mhz=1050 fbscale=2 fbfit=1 fb_filter=0 fb_threads=4 fb_flip=1 fb_beat=0 vblur=0 aks_keys=1 mtkbatt=1 connsys_step=17 connsys_bt=2 touchscreen=3 touch_poll_us=2000 mtkcam_skel=1 mtk_usb=1 no_ext2=1"'
+          python3 tools/chainboot.py stock_boot.img mtkloader/mtkloader.bin boot-ios.img payload.bin
+          ls -la boot-ios.img
+
+      - name: Cut the system image into fastboot slices (Android sparse, 96 MiB each)
+        run: |
+          cd "$RUNNER_TEMP/ym"
+          rm -rf system_slices
+          python3 tools/mksparse.py userland/system.apfs system_slices 96
+          ls system_slices | head
+          du -sh system_slices userland/system.apfs
+
+      - name: Upload boot image
+        uses: actions/upload-artifact@v4
+        with:
+          name: merlinx-ios165-boot
+          path: ${{ runner.temp }}/ym/boot-ios.img
+          retention-days: 14
+
+      - name: Upload system image slices
+        uses: actions/upload-artifact@v4
+        with:
+          name: merlinx-ios165-system
+          path: ${{ runner.temp }}/ym/system_slices
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: merlinx-ios165-logs
+          path: |
+            ${{ runner.temp }}/ym/build.log
+            ${{ runner.temp }}/ym/xnu-deps/*.log
+            ${{ runner.temp }}/ym/xnu-deps/build/mesa/*.log
+          retention-days: 7
+          if-no-files-found: ignore
