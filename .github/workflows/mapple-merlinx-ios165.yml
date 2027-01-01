@@ -86,6 +86,615 @@ jobs:
           EOF
           ls -la "$RUNNER_TEMP/ym/stock_boot.img" "$RUNNER_TEMP/ym/xnu/files/bsd/dev/redwood_emmc.c"
 
+      - name: Merlinx fixes (backlight KTD3136 and charger SMB1351)
+        run: |
+          cd "$RUNNER_TEMP/ym"
+          cat > xnu/files/bsd/dev/redwood_merlinx.c <<'XNUEOF'
+          /*
+           * merlinx (Xiaomi Redmi Note 9) extras for this kernel: the panel's backlight IC and the
+           * SMB1351 charger.
+           *
+           * Backlight (boot-arg merlinxbl=1): Kinetic KTD3136/KTD3137 (0x36/0x37) or TI LM3697 (0x36) on
+           * i2c0@0x11007000, reached with the MT6768 I2C v2 PIO/FIFO controller and the bus timing the
+           * boot loader left. Register map and probe order from the UniXNU-merlinx port (MerlinxBacklight,
+           * verified on this phone): KTD3136 0x00 DEV_ID (0x18; 0x12/0x19 KTD3137), 0x02 MODE bit 0 BL_EN,
+           * 0x04 RATIO_LSB bits 2:0, 0x05 RATIO_MSB bits 7:0 (11-bit level, written MSB last).
+           * redwood_backlight_power(0) (IOMobileFramebuffer selector 12: display off) clears BL_EN and the
+           * level; (1) restores the level it had.
+           *
+           * Charger (boot-arg merlinxchg=1): SMB1351 at 0x55 on i2c7, bit-banged on GPIO175 (SCL7) and
+           * GPIO176 (SDA7) with their pull-ups; enable pin GPIO166 low (merlinx device tree:
+           * enable-gpios = <&pio 166 GPIO_ACTIVE_LOW>). Initialisation is the mainline smb1351-charger
+           * driver's hw_init for the battery in the merlinx device tree: 1.8 A fast charge, 4.40 V float,
+           * 500 mA precharge, 200 mA termination, 1.5 A input limit.
+           */
+          #include <kern/clock.h>
+          #include <kern/locks.h>
+          #include <libkern/libkern.h>
+          #include <mach/mach_types.h>
+          #include <pexpert/pexpert.h>
+          #include <sys/systm.h>
+
+          extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+          static LCK_GRP_DECLARE(merlinx_grp, "merlinx");
+          static LCK_MTX_DECLARE(merlinx_mtx, &merlinx_grp);
+
+          static inline uint32_t
+          rd32(vm_offset_t base, uint32_t off)
+          {
+          	return *(volatile uint32_t *)(base + off);
+          }
+
+          static inline void
+          wr32(vm_offset_t base, uint32_t off, uint32_t value)
+          {
+          	*(volatile uint32_t *)(base + off) = value;
+          }
+
+          /* ---- MT6768 I2C v2, polling PIO (backlight IC on i2c0) ---- */
+
+          #define I2C_DATA_PORT           0x000
+          #define I2C_SLAVE_ADDR          0x004
+          #define I2C_INTR_MASK           0x008
+          #define I2C_INTR_STAT           0x00c
+          #define I2C_CONTROL             0x010
+          #define I2C_TRANSFER_LEN        0x014
+          #define I2C_TRANSAC_LEN         0x018
+          #define I2C_DELAY_LEN           0x01c
+          #define I2C_TIMING              0x020
+          #define I2C_START               0x024
+          #define I2C_EXT_CONF            0x028
+          #define I2C_LTIMING             0x02c
+          #define I2C_HS                  0x030
+          #define I2C_IO_CONFIG           0x034
+          #define I2C_FIFO_ADDR_CLR       0x038
+          #define I2C_SDA_TIMING          0x03c
+          #define I2C_TRANSFER_LEN_AUX    0x044
+          #define I2C_CLOCK_DIV           0x048
+          #define I2C_SOFTRESET           0x050
+          #define I2C_SCL_MIS_COMP        0x090
+          #define I2C_DCM_EN              0xf88
+
+          #define INTR_TRANSAC_COMP       (1u << 0)
+          #define INTR_ACKERR             (1u << 1)
+          #define INTR_HS_NACKERR         (1u << 2)
+          #define INTR_ARB_LOST           (1u << 3)
+          #define INTR_ALL                0x1fu
+          #define CTRL_ACKERR_DET_EN      (1u << 5)
+          #define CTRL_CLK_EXT_EN         (1u << 3)
+
+          static vm_offset_t i2c0_va, infra_va;
+
+          static int
+          i2c_wait_done(vm_offset_t bus)
+          {
+          	for (int i = 0; i < 2000; i++) {
+          		uint32_t stat = rd32(bus, I2C_INTR_STAT);
+
+          		if (stat & (INTR_TRANSAC_COMP | INTR_ACKERR | INTR_HS_NACKERR | INTR_ARB_LOST)) {
+          			wr32(bus, I2C_INTR_STAT, stat ? stat : INTR_ALL);
+          			if (stat & (INTR_ACKERR | INTR_HS_NACKERR)) {
+          				wr32(bus, I2C_FIFO_ADDR_CLR, 1);
+          				return -2;
+          			}
+          			if (stat & INTR_TRANSAC_COMP) {
+          				return 0;
+          			}
+          			return -3;
+          		}
+          		delay(10);
+          	}
+          	wr32(bus, I2C_START, 0);
+          	wr32(bus, I2C_INTR_STAT, INTR_ALL);
+          	wr32(bus, I2C_SOFTRESET, 1);
+          	delay(10);
+          	wr32(bus, I2C_SOFTRESET, 0);
+          	return -4;
+          }
+
+          static int
+          i2c_xfer(vm_offset_t bus, uint8_t addr7, const uint8_t *tx, uint32_t tx_len, uint8_t *rx, uint32_t rx_len)
+          {
+          	wr32(bus, I2C_INTR_MASK, 0);
+          	wr32(bus, I2C_INTR_STAT, INTR_ALL);
+          	wr32(bus, I2C_FIFO_ADDR_CLR, 1);
+          	wr32(bus, I2C_CONTROL, CTRL_ACKERR_DET_EN | CTRL_CLK_EXT_EN);
+          	wr32(bus, I2C_TRANSFER_LEN, tx_len ? tx_len : rx_len);
+          	wr32(bus, I2C_TRANSFER_LEN_AUX, 0);
+          	wr32(bus, I2C_TRANSAC_LEN, 1);
+          	wr32(bus, I2C_DELAY_LEN, 2);
+          	if (tx_len) {
+          		wr32(bus, I2C_SLAVE_ADDR, (uint32_t)addr7 << 1);
+          		for (uint32_t i = 0; i < tx_len; i++) {
+          			wr32(bus, I2C_DATA_PORT, tx[i]);
+          		}
+          	} else {
+          		wr32(bus, I2C_SLAVE_ADDR, ((uint32_t)addr7 << 1) | 1);
+          	}
+          	wr32(bus, I2C_START, 1);
+          	int rc = i2c_wait_done(bus);
+
+          	if (rc == 0 && rx != NULL) {
+          		for (uint32_t i = 0; i < rx_len; i++) {
+          			rx[i] = (uint8_t)(rd32(bus, I2C_DATA_PORT) & 0xff);
+          		}
+          	}
+          	return rc;
+          }
+
+          static int
+          i2c_write8(vm_offset_t bus, uint8_t addr7, uint8_t reg, uint8_t value)
+          {
+          	uint8_t buf[2] = { reg, value };
+
+          	return i2c_xfer(bus, addr7, buf, 2, NULL, 0);
+          }
+
+          /* register read as two clean transactions (the PIO FIFO's write-read mixing drops bytes) */
+          static int
+          i2c_read8(vm_offset_t bus, uint8_t addr7, uint8_t reg, uint8_t *value)
+          {
+          	int rc = i2c_xfer(bus, addr7, &reg, 1, NULL, 0);
+
+          	if (rc != 0) {
+          		return rc;
+          	}
+          	return i2c_xfer(bus, addr7, NULL, 0, value, 1);
+          }
+
+          static bool
+          i2c0_start(void)
+          {
+          	uint32_t timing;
+
+          	i2c0_va = ml_io_map(0x11007000, 0x1000);
+          	infra_va = ml_io_map(0x10001000, 0x1000);
+          	if (i2c0_va == 0 || infra_va == 0) {
+          		return false;
+          	}
+          	timing = rd32(i2c0_va, I2C_TIMING) & 0xffff;
+          	wr32(infra_va, 0x0084, 1u << 11);       /* clock gate: I2C AP busy */
+          	wr32(i2c0_va, I2C_START, 0);
+          	wr32(i2c0_va, I2C_INTR_MASK, 0);
+          	wr32(i2c0_va, I2C_INTR_STAT, INTR_ALL);
+          	wr32(i2c0_va, I2C_SOFTRESET, 1);
+          	delay(10);
+          	wr32(i2c0_va, I2C_SOFTRESET, 0);
+          	wr32(i2c0_va, I2C_FIFO_ADDR_CLR, 1);
+          	wr32(i2c0_va, I2C_INTR_STAT, INTR_ALL);
+          	wr32(i2c0_va, I2C_IO_CONFIG, 3);        /* open drain */
+          	wr32(i2c0_va, I2C_SCL_MIS_COMP, 0);
+          	if (timing != 0) {
+          		wr32(i2c0_va, I2C_CLOCK_DIV, rd32(i2c0_va, I2C_CLOCK_DIV) & 0xffff);
+          		wr32(i2c0_va, I2C_SDA_TIMING, rd32(i2c0_va, I2C_SDA_TIMING) & 0xffff);
+          		wr32(i2c0_va, I2C_LTIMING, rd32(i2c0_va, I2C_LTIMING) & 0xffff);
+          		wr32(i2c0_va, I2C_HS, rd32(i2c0_va, I2C_HS) & 0xffff);
+          		wr32(i2c0_va, I2C_EXT_CONF, rd32(i2c0_va, I2C_EXT_CONF) & 0xffff);
+          	} else {
+          		wr32(i2c0_va, I2C_TIMING, 0x0528);
+          		wr32(i2c0_va, I2C_LTIMING, 0x0528);
+          		wr32(i2c0_va, I2C_HS, 0x0102);
+          		wr32(i2c0_va, I2C_CLOCK_DIV, 0);
+          		wr32(i2c0_va, I2C_EXT_CONF, 0x8001);
+          		wr32(i2c0_va, I2C_SDA_TIMING, 0);
+          	}
+          	wr32(i2c0_va, I2C_TIMING, rd32(i2c0_va, I2C_TIMING) & 0xffff);
+          	wr32(i2c0_va, I2C_DELAY_LEN, 2);
+          	return true;
+          }
+
+          /* ---- the backlight IC ---- */
+
+          #define BL_KTD_DEV_ID           0x00
+          #define BL_KTD_MODE             0x02
+          #define BL_KTD_RATIO_LSB        0x04
+          #define BL_KTD_RATIO_MSB        0x05
+          #define BL_LM_REV               0x00
+          #define BL_LM_CTRL_A_LSB        0x20
+          #define BL_LM_CTRL_A_MSB        0x21
+          #define BL_LM_CTRL_B_LSB        0x22
+          #define BL_LM_CTRL_B_MSB        0x23
+          #define BL_LM_CTRL_EN           0x24
+          #define BL_MAX                  2047u
+
+          static struct {
+          	bool ready, on, ktd;
+          	uint8_t addr, mode, bank;
+          	uint32_t level;
+          } bl;
+
+          static void
+          bl_write_hw(uint32_t level)
+          {
+          	uint8_t lsb, msb;
+          	bool want;
+
+          	if (level > BL_MAX) {
+          		level = BL_MAX;
+          	}
+          	lsb = (uint8_t)(level & 7);
+          	msb = (uint8_t)((level >> 3) & 0xff);
+          	want = level > 0;
+
+          	if (bl.ktd) {
+          		(void)i2c_write8(i2c0_va, bl.addr, BL_KTD_RATIO_LSB, lsb);
+          		(void)i2c_write8(i2c0_va, bl.addr, BL_KTD_RATIO_MSB, msb);
+          		if (want != bl.on) {
+          			(void)i2c_write8(i2c0_va, bl.addr, BL_KTD_MODE,
+          			    want ? (uint8_t)(bl.mode | 1) : (uint8_t)(bl.mode & ~1));
+          			bl.on = want;
+          		}
+          	} else {
+          		if (bl.bank & 1) {
+          			(void)i2c_write8(i2c0_va, bl.addr, BL_LM_CTRL_A_LSB, lsb);
+          			(void)i2c_write8(i2c0_va, bl.addr, BL_LM_CTRL_A_MSB, msb);
+          		}
+          		if (bl.bank & 2) {
+          			(void)i2c_write8(i2c0_va, bl.addr, BL_LM_CTRL_B_LSB, lsb);
+          			(void)i2c_write8(i2c0_va, bl.addr, BL_LM_CTRL_B_MSB, msb);
+          		}
+          		if (want != bl.on) {
+          			(void)i2c_write8(i2c0_va, bl.addr, BL_LM_CTRL_EN,
+          			    want ? (uint8_t)(bl.mode | bl.bank) : (uint8_t)(bl.mode & ~bl.bank));
+          			bl.on = want;
+          		}
+          	}
+          	if (level > 0) {
+          		bl.level = level;
+          	}
+          }
+
+          void
+          redwood_backlight_power(int on)
+          {
+          	/* IOMobileFramebuffer selector 12: 0 display off (lock / sleep), else on */
+          	lck_mtx_lock(&merlinx_mtx);
+          	if (bl.ready) {
+          		if (!on) {
+          			bl_write_hw(0);
+          		} else {
+          			bl_write_hw(bl.level ? bl.level : BL_MAX);
+          		}
+          	}
+          	lck_mtx_unlock(&merlinx_mtx);
+          }
+
+          static bool
+          bl_init(void)
+          {
+          	uint8_t id37 = 0, id36 = 0, mode = 0, lsb = 0, msb = 0;
+          	int rc37, rc36;
+
+          	if (!i2c0_start()) {
+          		printf("merlinx: backlight: i2c0 could not be mapped\n");
+          		return false;
+          	}
+          	rc37 = i2c_read8(i2c0_va, 0x37, BL_KTD_DEV_ID, &id37);
+          	rc36 = i2c_read8(i2c0_va, 0x36, BL_KTD_DEV_ID, &id36);
+          	if (rc37 == 0 && (id37 == 0x12 || id37 == 0x18 || id37 == 0x19)) {
+          		bl.addr = 0x37;
+          		bl.ktd = true;
+          	} else if (rc36 == 0 && (id36 == 0x12 || id36 == 0x18 || id36 == 0x19)) {
+          		bl.addr = 0x36;
+          		bl.ktd = true;
+          	} else if (rc36 == 0) {
+          		bl.addr = 0x36;
+          		bl.ktd = false;
+          	} else {
+          		printf("merlinx: backlight: no IC on i2c0 (0x37 rc %d id %#x, 0x36 rc %d id %#x)\n",
+          		    rc37, id37, rc36, id36);
+          		return false;
+          	}
+          	if (bl.ktd) {
+          		(void)i2c_read8(i2c0_va, bl.addr, BL_KTD_MODE, &mode);
+          		(void)i2c_read8(i2c0_va, bl.addr, BL_KTD_RATIO_LSB, &lsb);
+          		(void)i2c_read8(i2c0_va, bl.addr, BL_KTD_RATIO_MSB, &msb);
+          		bl.mode = mode;
+          		bl.on = (mode & 1) != 0;
+          		bl.level = ((uint32_t)msb << 3) | (lsb & 7);
+          		printf("merlinx: backlight: KTD313x at %#x, mode %#x, level %u\n", bl.addr, mode, bl.level);
+          	} else {
+          		uint8_t lsb_b = 0, msb_b = 0;
+
+          		(void)i2c_read8(i2c0_va, bl.addr, BL_LM_CTRL_EN, &mode);
+          		bl.bank = (mode & 3) ? (mode & 3) : 3;
+          		if (bl.bank & 1) {
+          			(void)i2c_read8(i2c0_va, bl.addr, BL_LM_CTRL_A_LSB, &lsb);
+          			(void)i2c_read8(i2c0_va, bl.addr, BL_LM_CTRL_A_MSB, &msb);
+          		}
+          		if (bl.bank & 2) {
+          			(void)i2c_read8(i2c0_va, bl.addr, BL_LM_CTRL_B_LSB, &lsb_b);
+          			(void)i2c_read8(i2c0_va, bl.addr, BL_LM_CTRL_B_MSB, &msb_b);
+          		}
+          		bl.mode = mode;
+          		bl.on = (mode & bl.bank) != 0;
+          		bl.level = ((uint32_t)(msb ? msb : msb_b) << 3) | ((msb ? lsb : lsb_b) & 7);
+          		printf("merlinx: backlight: LM3697 at %#x, ctrl %#x, level %u\n", bl.addr, mode, bl.level);
+          	}
+          	bl.ready = true;
+          	return true;
+          }
+
+          /* ---- SMB1351 charger on i2c7, bit-banged on GPIO175 (SCL) / GPIO176 (SDA) ---- */
+
+          #define GPIO_PA                 0x10005000u
+          #define IOCFG_BL_PA             0x10002600u
+          #define IOCFG_LM_PA             0x10002200u
+          #define CHG_SCL_PIN             175u
+          #define CHG_SDA_PIN             176u
+          #define CHG_EN_PIN              166u
+          #define CHG_ADDR                0x55u
+          #define CHG_CFG_ACCESS          0x40u
+
+          static vm_offset_t gpio_va, iocfg_bl_va, iocfg_lm_va;
+
+          static void
+          pin_mode(uint32_t pin, uint32_t mode)
+          {
+          	uint32_t off = 0x300 + 0x10 * (pin / 8);
+          	uint32_t shift = 4 * (pin % 8);
+
+          	wr32(gpio_va, off, (rd32(gpio_va, off) & ~(0xfu << shift)) | (mode << shift));
+          }
+
+          static void
+          pin_out(uint32_t pin, int level)
+          {
+          	uint32_t bank = pin / 32, bit = 1u << (pin % 32);
+
+          	wr32(gpio_va, (level ? 0x104 : 0x108) + 0x10 * bank, bit);
+          	wr32(gpio_va, 0x004 + 0x10 * bank, bit);
+          }
+
+          static void
+          pin_line(uint32_t pin, int high)
+          {
+          	uint32_t bank = pin / 32, bit = 1u << (pin % 32);
+
+          	if (high) {
+          		wr32(gpio_va, 0x008 + 0x10 * bank, bit);        /* input: the pull-up takes it high */
+          	} else {
+          		wr32(gpio_va, 0x108 + 0x10 * bank, bit);
+          		wr32(gpio_va, 0x004 + 0x10 * bank, bit);
+          	}
+          }
+
+          static int
+          pin_level(uint32_t pin)
+          {
+          	return (int)((rd32(gpio_va, 0x200 + 0x10 * (pin / 32)) >> (pin % 32)) & 1);
+          }
+
+          static void
+          bb_scl(int high)
+          {
+          	pin_line(CHG_SCL_PIN, high);
+          	delay(5);
+          }
+
+          static void
+          bb_sda(int high)
+          {
+          	pin_line(CHG_SDA_PIN, high);
+          	delay(5);
+          }
+
+          static void
+          bb_start(void)
+          {
+          	bb_sda(1);
+          	bb_scl(1);
+          	bb_sda(0);
+          	bb_scl(0);
+          }
+
+          static void
+          bb_stop(void)
+          {
+          	bb_sda(0);
+          	bb_scl(1);
+          	bb_sda(1);
+          }
+
+          static bool
+          bb_write_byte(uint8_t value)
+          {
+          	for (int i = 7; i >= 0; i--) {
+          		bb_sda((value >> i) & 1);
+          		bb_scl(1);
+          		bb_scl(0);
+          	}
+          	bb_sda(1);
+          	bb_scl(1);
+          	bool ack = pin_level(CHG_SDA_PIN) == 0;
+
+          	bb_scl(0);
+          	return ack;
+          }
+
+          static uint8_t
+          bb_read_byte(bool ack)
+          {
+          	uint8_t value = 0;
+
+          	for (int i = 0; i < 8; i++) {
+          		bb_sda(1);
+          		bb_scl(1);
+          		value = (uint8_t)((value << 1) | (pin_level(CHG_SDA_PIN) & 1));
+          		bb_scl(0);
+          	}
+          	bb_sda(ack ? 0 : 1);
+          	bb_scl(1);
+          	bb_scl(0);
+          	bb_sda(1);
+          	return value;
+          }
+
+          static bool
+          chg_write(uint8_t reg, uint8_t value)
+          {
+          	bool ok;
+
+          	bb_start();
+          	ok = bb_write_byte(CHG_ADDR << 1) && bb_write_byte(reg) && bb_write_byte(value);
+          	bb_stop();
+          	if (!ok) {
+          		printf("merlinx: charger: no answer writing %#x (SCL %d, SDA %d)\n", reg,
+          		    pin_level(CHG_SCL_PIN), pin_level(CHG_SDA_PIN));
+          	}
+          	return ok;
+          }
+
+          static bool
+          chg_read(uint8_t reg, uint8_t *value)
+          {
+          	bool ok;
+
+          	bb_start();
+          	ok = bb_write_byte(CHG_ADDR << 1) && bb_write_byte(reg);
+          	if (ok) {
+          		bb_start();
+          		ok = bb_write_byte((CHG_ADDR << 1) | 1);
+          	}
+          	if (ok) {
+          		*value = bb_read_byte(false);
+          	}
+          	bb_stop();
+          	return ok;
+          }
+
+          static bool
+          chg_masked(uint8_t reg, uint8_t mask, uint8_t value)
+          {
+          	uint8_t old;
+
+          	if (!chg_read(reg, &old)) {
+          		return false;
+          	}
+          	return chg_write(reg, (uint8_t)((old & ~mask) | (value & mask)));
+          }
+
+          static bool
+          chg_init(void)
+          {
+          	uint8_t rev = 0, s0 = 0, s1 = 0, s4 = 0;
+          	uint32_t bl_bit = 1u << 26, sda_bit = 1u << 29, en_bit = 1u << 1;
+
+          	gpio_va = ml_io_map(GPIO_PA, 0x1000);
+          	iocfg_bl_va = ml_io_map(IOCFG_BL_PA, 0x200);
+          	iocfg_lm_va = ml_io_map(IOCFG_LM_PA, 0x200);
+          	if (gpio_va == 0 || iocfg_bl_va == 0 || iocfg_lm_va == 0) {
+          		printf("merlinx: charger: GPIO could not be mapped\n");
+          		return false;
+          	}
+          	/* enable pin GPIO166 low, no pull (merlinx device tree: charger-pins) */
+          	wr32(iocfg_lm_va, 0x40, rd32(iocfg_lm_va, 0x40) & ~en_bit);     /* pull-up off */
+          	wr32(iocfg_lm_va, 0x30, rd32(iocfg_lm_va, 0x30) & ~en_bit);     /* pull-down off */
+          	pin_mode(CHG_EN_PIN, 0);
+          	pin_out(CHG_EN_PIN, 0);
+          	/* i2c7 pins: GPIO mode, input buffer on, pull-up on (iocfg_bl: IES 0x40, PD 0x50, PU 0x60) */
+          	wr32(iocfg_bl_va, 0x50, rd32(iocfg_bl_va, 0x50) & ~(bl_bit | sda_bit));
+          	wr32(iocfg_bl_va, 0x60, rd32(iocfg_bl_va, 0x60) | (bl_bit | sda_bit));
+          	wr32(iocfg_bl_va, 0x40, rd32(iocfg_bl_va, 0x40) | (bl_bit | sda_bit));
+          	pin_mode(CHG_SCL_PIN, 0);
+          	pin_mode(CHG_SDA_PIN, 0);
+          	bb_scl(1);
+          	bb_sda(1);
+          	delay(1000);
+
+          	if (!chg_read(0x3f, &rev)) {
+          		printf("merlinx: charger: no SMB1351 answer at 0x%x (SCL %d, SDA %d)\n", CHG_ADDR,
+          		    pin_level(CHG_SCL_PIN), pin_level(CHG_SDA_PIN));
+          		return false;
+          	}
+          	printf("merlinx: charger: SMB1351 rev %#x\n", rev);
+
+          	/* configuration registers need the write access bit of CMD_I2C (0x30) */
+          	(void)chg_masked(0x30, CHG_CFG_ACCESS, CHG_CFG_ACCESS);
+          	(void)chg_masked(0x08, 0x01, 0x00);     /* watchdog off */
+          	(void)chg_masked(0x07, 0xc0, 0x00);     /* minimum system voltage 3.15 V */
+          	(void)chg_masked(0x12, 0x01, 0x01);     /* battery missing source: THERM pin */
+          	(void)chg_masked(0x06, 0xf8, 0x86);     /* charger enable by I2C: STAT pin static, APSD done, LED blink */
+          	(void)chg_masked(0x01, 0x03, 0x00);     /* USB 2/3 mode by I2C, 500 mA = 1 */
+          	(void)chg_masked(0x02, 0x94, 0x94);     /* suspend by I2C, AICL on, APSD on */
+          	(void)chg_masked(0x0e, 0x01, 0x01);     /* STAT pin static */
+          	(void)chg_masked(0x11, 0x08, 0x00);     /* do not suspend on an SDP port */
+          	(void)chg_masked(0x14, 0xc0, 0xc0);     /* adapter configuration */
+          	/* fast charge 1800 mA (index 4, bits 7:4), input limit 1500 mA (index 6, bits 3:0) */
+          	(void)chg_write(0x00, (uint8_t)((4 << 4) | 6));
+          	/* float voltage 4.40 V: (4400 - 3500) / 20 = 45 */
+          	(void)chg_masked(0x03, 0x3f, (uint8_t)45);
+          	/* precharge 500 mA (index 3, bits 7:5), termination 200 mA (index 0, bits 4:2) */
+          	(void)chg_masked(0x01, 0xfc, (uint8_t)(3 << 5));
+          	(void)chg_masked(0x04, 0x40, 0x00);     /* termination enabled (ITERM_EN = 0) */
+          	/* input limit command: override, not suspended, input current mode, AC mode */
+          	(void)chg_masked(0x31, 0xcf, 0x89);
+          	/* charge on, OTG off */
+          	(void)chg_masked(0x32, 0x03, 0x02);
+          	(void)chg_write(0x0c, 0xff);            /* fault IRQ mask */
+          	(void)chg_write(0x0d, 0xff);            /* status IRQ mask */
+          	(void)chg_read(0x36, &s0);
+          	(void)chg_read(0x37, &s1);
+          	(void)chg_read(0x3a, &s4);
+          	printf("merlinx: charger: status %#x, %#x, %#x (input usb %d, chg state %#x)\n",
+          	    s0, s1, s4, (s1 & 1) != 0, (s4 >> 1) & 3);
+          	return true;
+          }
+
+          void
+          redwood_merlinx_init(void)
+          {
+          	uint32_t on = 0;
+
+          	if (PE_parse_boot_argn("merlinxbl", &on, sizeof(on)) && on) {
+          		lck_mtx_lock(&merlinx_mtx);
+          		if (!bl_init()) {
+          			printf("merlinx: backlight not started\n");
+          		}
+          		lck_mtx_unlock(&merlinx_mtx);
+          	}
+          	on = 0;
+          	if (PE_parse_boot_argn("merlinxchg", &on, sizeof(on)) && on) {
+          		if (!chg_init()) {
+          			printf("merlinx: charger not started\n");
+          		}
+          	}
+          }
+          XNUEOF
+          python3 - <<'PYEOF'
+          import pathlib
+          root = pathlib.Path(".")
+          p = root / "xnu/files/bsd/dev/redwood_input.c"
+          s = p.read_text()
+          old = "void\nredwood_input_init(void)\n{\n\tint major = cdevsw_add(-1, &touch_cdevsw);"
+          assert s.count(old) == 1
+          s = s.replace(old, "extern void redwood_merlinx_init(void);\n\n" + old, 1)
+          old = "\tredwood_mtkbatt_init();\n"
+          assert s.count(old) == 1
+          s = s.replace(old, old + "\tredwood_merlinx_init();\n", 1)
+          p.write_text(s)
+
+          p = root / "xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
+          s = p.read_text()
+          old = 'extern "C" void redwood_keep(const char * format, ...) __printflike(1, 2);\n'
+          assert s.count(old) == 1
+          s = s.replace(old, old + 'extern "C" void redwood_backlight_power(int on);\n', 1)
+          old = "\tcase kFBMethodSwapSignal:\n\tcase kFBMethodSwapCancel:\n\tcase kFBMethodSwapCancelAll:\n\tcase kFBMethodRequestPowerChange:\n\tcase kFBMethodChangeFrameInfo:\n\t\treturn kIOReturnSuccess;\n"
+          assert s.count(old) == 1, s.count(old)
+          new = "\tcase kFBMethodSwapSignal:\n\tcase kFBMethodSwapCancel:\n\tcase kFBMethodSwapCancelAll:\n\tcase kFBMethodChangeFrameInfo:\n\t\treturn kIOReturnSuccess;\n\n\tcase kFBMethodRequestPowerChange:               /* in: 0 the display off (lock / sleep), else on */\n\t\tif (args->scalarInputCount >= 1) {\n\t\t\tredwood_backlight_power(in[0] != 0);\n\t\t}\n\t\treturn kIOReturnSuccess;\n"
+          s = s.replace(old, new, 1)
+          p.write_text(s)
+
+          p = root / "xnu/redwood.patch"
+          s = p.read_text()
+          old = "+bsd/dev/redwood_mtkbatt.c\tstandard\n"
+          assert s.count(old) == 1
+          s = s.replace(old, old + "+bsd/dev/redwood_merlinx.c\tstandard\n", 1)
+          p.write_text(s)
+          print("merlinx fixes applied")
+          PYEOF
+
       - name: Fetch iOS 16.5 (20F66) files from Apple (about 7 GB download)
         run: |
           cd "$RUNNER_TEMP/ym"
@@ -138,9 +747,13 @@ jobs:
           cd "$RUNNER_TEMP/ym"
           K=xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837
           python3 xnuloader/mkpayload.py -o payload.bin "kernel=$K" "loader=prebuilt/loader.efi" "ramdisk=userland/root.apfs"
-          bash mtkloader/build.sh -DXNU_CORES=8 -DXNU_VERBOSE=0 '-DXNU_EXTRA_ARGS="cpus=8 small_cores_after=0 buttons=2 mtk_cpufreq=3 a75_mhz=2000 a55_mhz=1800 mali=1 mali_mhz=1050 fbscale=2 fbfit=1 fb_filter=0 fb_threads=4 fb_flip=1 fb_beat=0 vblur=0 aks_keys=1 mtkbatt=1 connsys_step=17 connsys_bt=2 touchscreen=3 touch_poll_us=2000 mtkcam_skel=1 mtk_usb=1 no_ext2=1"'
+          ARGS="cpus=8 small_cores_after=0 buttons=2 mtk_cpufreq=3 a75_mhz=2000 a55_mhz=1800 mali=1 mali_mhz=1050 fbscale=2 fbfit=1 fb_filter=1 fb_threads=4 fb_flip=1 fb_beat=0 vblur=0 aks_keys=1 mtkbatt=1 merlinxbl=1 merlinxchg=1 connsys_step=17 connsys_bt=2 touchscreen=3 touch_poll_us=2000 mtkcam_skel=1 mtk_usb=1 no_ext2=1"
+          bash mtkloader/build.sh -DXNU_CORES=8 -DXNU_VERBOSE=0 "-DXNU_EXTRA_ARGS=\"$ARGS\""
           python3 tools/chainboot.py stock_boot.img mtkloader/mtkloader.bin boot-ios.img payload.bin
-          ls -la boot-ios.img
+          ARGS_HI=$(printf '%s' "$ARGS" | sed 's/fbscale=2/fbscale=3/')
+          bash mtkloader/build.sh -DXNU_CORES=8 -DXNU_VERBOSE=0 "-DXNU_EXTRA_ARGS=\"$ARGS_HI\""
+          python3 tools/chainboot.py stock_boot.img mtkloader/mtkloader.bin boot-ios-hires.img payload.bin
+          ls -la boot-ios.img boot-ios-hires.img
 
       - name: Cut the system image into fastboot slices (Android sparse, 96 MiB each)
         run: |
@@ -154,7 +767,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: merlinx-ios165-boot
-          path: ${{ runner.temp }}/ym/boot-ios.img
+          path: |
+            ${{ runner.temp }}/ym/boot-ios.img
+            ${{ runner.temp }}/ym/boot-ios-hires.img
           retention-days: 14
 
       - name: Upload system image slices
