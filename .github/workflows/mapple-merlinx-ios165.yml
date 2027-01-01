@@ -390,9 +390,15 @@ jobs:
           		(void)i2c_read8(i2c0_va, bl.addr, BL_KTD_MODE, &mode);
           		(void)i2c_read8(i2c0_va, bl.addr, BL_KTD_RATIO_LSB, &lsb);
           		(void)i2c_read8(i2c0_va, bl.addr, BL_KTD_RATIO_MSB, &msb);
+          		if (mode == 0) {
+          			mode = 0xa9;    /* the value the boot loader leaves (UniXNU-merlinx) */
+          		}
           		bl.mode = mode;
           		bl.on = (mode & 1) != 0;
           		bl.level = ((uint32_t)msb << 3) | (lsb & 7);
+          		if (bl.level == 0) {
+          			bl.level = BL_MAX;
+          		}
           		printf("merlinx: backlight: KTD313x at %#x, mode %#x, level %u\n", bl.addr, mode, bl.level);
           	} else {
           		uint8_t lsb_b = 0, msb_b = 0;
@@ -691,6 +697,9 @@ jobs:
           old = "+bsd/dev/redwood_mtkbatt.c\tstandard\n"
           assert s.count(old) == 1
           s = s.replace(old, old + "+bsd/dev/redwood_merlinx.c\tstandard\n", 1)
+          old = "@@ -109,6 +109,52 @@"          # the files hunk gets one more new line
+          assert s.count(old) == 1
+          s = s.replace(old, "@@ -109,6 +109,53 @@", 1)
           p.write_text(s)
           print("merlinx fixes applied")
           PYEOF
