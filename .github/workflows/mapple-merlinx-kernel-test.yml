@@ -3674,12 +3674,6 @@ jobs:
           	const uint8_t *src = (const uint8_t *)(su.dma + DMA_BOUNCE);
           	static bool first_written;
           	static bool write_failed;
-          	static uint32_t calls;
-
-          	calls++;
-          	if (calls <= 48) {
-          		printf("EMMC: wr call %u: %u blocks at 0x%llx\n", calls, count, lba);
-          	}
 
           	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
           	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
@@ -3691,9 +3685,6 @@ jobs:
           		uint64_t sec = (lba + b) * EMMC_SECTORS_4K;
           		for (uint32_t i = 0; i < EMMC_SECTORS_4K; i++) {
           			const uint32_t *word = (const uint32_t *)(const void *)(src + b * UFS_BLOCK + i * EMMC_SECTOR);
-          			if (calls >= 13 && calls <= 20 && (i & 1) == 0) {
-          				printf("EMMC: call %u sector %u enter\n", calls, i);
-          			}
           			int error = emmc_write_sector(sec + i, word);
 
           			if (error) {
@@ -3706,9 +3697,6 @@ jobs:
           	if (!first_written && !write_failed) {
           		first_written = true;
           		printf("EMMC: first write ok: %u blocks at 0x%llx\n", count, lba);
-          	}
-          	if (calls <= 48) {
-          		printf("EMMC: wr call %u done\n", calls);
           	}
           	return 0;
           }
@@ -3872,33 +3860,6 @@ jobs:
           	if (su.writable) {
           		printf("EMMC: writes enabled\\n");
           	}''')
-
-          rep('''static void
-          mapple_ufs_strategy(buf_t bp)
-          {
-          	int error = 0;
-          ''', '''static void
-          mapple_ufs_strategy(buf_t bp)
-          {
-          	int error = 0;
-          	printf("STRAT: %c off 0x%llx count %u\\n", (buf_flags(bp) & B_READ) ? 'R' : 'W',
-          	    (unsigned long long)buf_blkno(bp) * su.secsize, buf_count(bp));
-          ''')
-
-          rep('''done:
-          	if (error) {
-          		buf_seterror(bp, error);
-          	}
-          	buf_biodone(bp);
-          }
-          ''', '''done:
-          	printf("STRAT: done %d\\n", error);
-          	if (error) {
-          		buf_seterror(bp, error);
-          	}
-          	buf_biodone(bp);
-          }
-          ''')
 
           for gone in ("REG_CAP", "REG_HCS", "REG_UTRL", "utrd", "ucd", "ufs_scsi"):
               assert gone not in s, ("leftover UFS symbol: " + gone)
