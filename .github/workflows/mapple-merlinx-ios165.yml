@@ -106,7 +106,21 @@ jobs:
       - name: Build Mesa Panfrost and softpipe for the Mali GPU
         run: |
           cd "$RUNNER_TEMP/ym"
-          DRIVERS="softpipe,panfrost" bash tools/mk-mesa.sh || { echo "== meson setup =="; tail -80 xnu-deps/build/mesa/meson-setup.log 2>/dev/null; echo "== ninja =="; tail -120 xnu-deps/build/mesa/ninja.log 2>/dev/null; exit 1; }
+          mkdir -p xnu-deps/build/mesa
+          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o xnu-deps/build/mesa/mesa-25.0.7.tar.xz \
+            https://archive.mesa3d.org/mesa-25.0.7.tar.xz
+          echo "592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6  xnu-deps/build/mesa/mesa-25.0.7.tar.xz" | sha256sum -c -
+          sed -i 's# > meson-setup\.log# > meson-setup.log 2>\&1#; s# > ninja\.log# > ninja.log 2>\&1#' tools/mk-mesa.sh
+          DRIVERS="softpipe,panfrost" bash tools/mk-mesa.sh || {
+            rc=$?
+            set +e
+            echo "== mk-mesa failed with exit code $rc =="
+            for f in xnu-deps/build/mesa/meson-setup.log xnu-deps/build/mesa/ninja.log; do
+              echo "== $f =="
+              tail -120 "$f" 2>&1 || true
+            done
+            exit $rc
+          }
           ls -la xnu-deps/build/mesa/out/
 
       - name: Build userland (root.apfs and system.apfs, about 2.5 GB)
