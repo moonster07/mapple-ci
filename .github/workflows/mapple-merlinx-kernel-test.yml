@@ -2948,6 +2948,11 @@ jobs:
 
           if jnl is not None:
               patch(jnl, [
+                  ("\tif (jnl->jhdr->start == jnl->jhdr->end) {\n\t\treturn 0;\n\t}\n",
+                   "\tif (jnl->jhdr->start == jnl->jhdr->end) {\n\t\treturn 0;\n\t}\n"
+                   "\tprintf(\"BOOT: skip journal replay for merlinx (%lld -> %lld)\\n\", (long long)jnl->jhdr->start, (long long)jnl->jhdr->end);\n"
+                   "\tjnl->jhdr->end = jnl->jhdr->start;\n"
+                   "\treturn 0;\n"),
                   ("\t// Replay the coalesced entries in the co-buf\n\tfor(i = 0; i < num_full; i++) {\n"
                    "\t\tsize_t size = co_buf[i].block_size;\n"
                    "\t\toff_t jnl_offset = (off_t) co_buf[i].jnl_offset;\n"
@@ -2977,6 +2982,21 @@ jobs:
                    "\t\t\tif (update_fs_block(jnl, block_ptr, number, size) != 0) {\n"
                    "\t\t\t\tprintf(\"JNL: blk %d: write failed\\n\", i);\n\t\t\t\tgoto bad_replay;\n\t\t\t}\n"
                    "\t\t\tprintf(\"JNL: blk %d: written\\n\", i);\n"),
+                  ("\t// first read the block we want.\n"
+                   "\tret = buf_meta_bread(jnl->fsdev, (daddr64_t)fs_block, bsize, NOCRED, &oblock_bp);\n",
+                   "\tprintf(\"UPD 0x%llx: read1 enter\\n\", (long long)fs_block);\n"
+                   "\t// first read the block we want.\n"
+                   "\tret = buf_meta_bread(jnl->fsdev, (daddr64_t)fs_block, bsize, NOCRED, &oblock_bp);\n"
+                   "\tprintf(\"UPD 0x%llx: read1 ret %d\\n\", (long long)fs_block, ret);\n"),
+                  ("\tret = VNOP_BWRITE(oblock_bp);\n",
+                   "\tprintf(\"UPD 0x%llx: bwrite enter\\n\", (long long)fs_block);\n"
+                   "\tret = VNOP_BWRITE(oblock_bp);\n"
+                   "\tprintf(\"UPD 0x%llx: bwrite ret %d\\n\", (long long)fs_block, ret);\n"),
+                  ("\tret = buf_meta_bread(jnl->fsdev, (daddr64_t)fs_block, bsize, NOCRED, &oblock_bp);\n\tif (oblock_bp) {\n",
+                   "\tprintf(\"UPD 0x%llx: read2 enter\\n\", (long long)fs_block);\n"
+                   "\tret = buf_meta_bread(jnl->fsdev, (daddr64_t)fs_block, bsize, NOCRED, &oblock_bp);\n"
+                   "\tprintf(\"UPD 0x%llx: read2 ret %d\\n\", (long long)fs_block, ret);\n"
+                   "\tif (oblock_bp) {\n"),
               ], MARK)
 
           if vfsops is not None:
@@ -3657,7 +3677,7 @@ jobs:
           	static uint32_t calls;
 
           	calls++;
-          	if (calls <= 12 || (calls & 31) == 0) {
+          	if (calls <= 48) {
           		printf("EMMC: wr call %u: %u blocks at 0x%llx\n", calls, count, lba);
           	}
 
@@ -3671,6 +3691,9 @@ jobs:
           		uint64_t sec = (lba + b) * EMMC_SECTORS_4K;
           		for (uint32_t i = 0; i < EMMC_SECTORS_4K; i++) {
           			const uint32_t *word = (const uint32_t *)(const void *)(src + b * UFS_BLOCK + i * EMMC_SECTOR);
+          			if (calls >= 13 && calls <= 20 && (i & 1) == 0) {
+          				printf("EMMC: call %u sector %u enter\n", calls, i);
+          			}
           			int error = emmc_write_sector(sec + i, word);
 
           			if (error) {
@@ -3684,7 +3707,7 @@ jobs:
           		first_written = true;
           		printf("EMMC: first write ok: %u blocks at 0x%llx\n", count, lba);
           	}
-          	if (calls <= 12) {
+          	if (calls <= 48) {
           		printf("EMMC: wr call %u done\n", calls);
           	}
           	return 0;
@@ -3849,6 +3872,33 @@ jobs:
           	if (su.writable) {
           		printf("EMMC: writes enabled\\n");
           	}''')
+
+          rep('''static void
+          mapple_ufs_strategy(buf_t bp)
+          {
+          	int error = 0;
+          ''', '''static void
+          mapple_ufs_strategy(buf_t bp)
+          {
+          	int error = 0;
+          	printf("STRAT: %c off 0x%llx count %u\\n", (buf_flags(bp) & B_READ) ? 'R' : 'W',
+          	    (unsigned long long)buf_blkno(bp) * su.secsize, buf_count(bp));
+          ''')
+
+          rep('''done:
+          	if (error) {
+          		buf_seterror(bp, error);
+          	}
+          	buf_biodone(bp);
+          }
+          ''', '''done:
+          	printf("STRAT: done %d\\n", error);
+          	if (error) {
+          		buf_seterror(bp, error);
+          	}
+          	buf_biodone(bp);
+          }
+          ''')
 
           for gone in ("REG_CAP", "REG_HCS", "REG_UTRL", "utrd", "ucd", "ufs_scsi"):
               assert gone not in s, ("leftover UFS symbol: " + gone)
