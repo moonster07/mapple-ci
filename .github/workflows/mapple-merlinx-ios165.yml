@@ -651,6 +651,92 @@ jobs:
           	return true;
           }
 
+          /* ---- MT6358 audio codec probe through the PMIC wrapper (boot-arg merlinxaud=1) ---- */
+          /*
+           * The Redmi Note 9's sound card (mt6768-xiaomi-merlin.dts) is the MT6768 AFE (0x11210000) feeding
+           * the MT6358 PMIC's audio codec, with a Cirrus CS35L41 speaker amplifier on SPI3. The codec's
+           * registers sit in the PMIC's register space (mt6358.h: AUD_TOP_ID 0x2200, AUDIO_DIG_DSN_ID 0x2280),
+           * so the PMIC wrapper (PWRAP, 0x1000d000) reads them - the same WACS2 channel redwood_mtkkeys.c
+           * uses. This probe only reads the ID and revision registers and prints them; it changes nothing.
+           */
+
+          extern void redwood_pwrap_lock(void);
+          extern void redwood_pwrap_unlock(void);
+
+          #define AUD_PWRAP_PHYS      0x1000d000u
+          #define AUD_PWRAP_CMD       0xc20
+          #define AUD_PWRAP_RDATA     0xc24
+          #define AUD_PWRAP_VLDCLR    0xc28
+          #define AUD_MT6358_AUD_TOP_ID        0x2200
+          #define AUD_MT6358_AUD_TOP_REV0      0x2202
+          #define AUD_MT6358_AUD_TOP_DBI       0x2204
+          #define AUD_MT6358_AUD_TOP_DXI       0x2206
+          #define AUD_MT6358_AUDIO_DIG_DSN_ID  0x2280
+          #define AUD_MT6358_AUDIO_DIG_REV0    0x2282
+
+          static vm_offset_t aud_pwrap_va;
+
+          static bool
+          aud_pwrap_wait(uint32_t state)
+          {
+          	uint32_t spin;
+
+          	for (spin = 0; spin < 100000; spin++) {
+          		if (((rd32(aud_pwrap_va, AUD_PWRAP_RDATA) >> 16) & 7u) == state) {
+          			return true;
+          		}
+          	}
+          	return false;
+          }
+
+          static bool
+          aud_pmic_read(uint32_t reg, uint32_t *value)
+          {
+          	bool ok = false;
+
+          	redwood_pwrap_lock();
+          	if (aud_pwrap_wait(0)) {
+          		wr32(aud_pwrap_va, AUD_PWRAP_CMD, (reg >> 1) << 16);
+          		if (aud_pwrap_wait(6)) {
+          			*value = rd32(aud_pwrap_va, AUD_PWRAP_RDATA) & 0xffff;
+          			wr32(aud_pwrap_va, AUD_PWRAP_VLDCLR, 1);
+          			ok = true;
+          		}
+          	}
+          	redwood_pwrap_unlock();
+          	return ok;
+          }
+
+          static void
+          aud_probe(void)
+          {
+          	static const struct { const char *name; uint32_t reg; } regs[] = {
+          		{ "AUD_TOP_ID",      AUD_MT6358_AUD_TOP_ID },
+          		{ "AUD_TOP_REV0",    AUD_MT6358_AUD_TOP_REV0 },
+          		{ "AUD_TOP_DBI",     AUD_MT6358_AUD_TOP_DBI },
+          		{ "AUD_TOP_DXI",     AUD_MT6358_AUD_TOP_DXI },
+          		{ "AUDIO_DIG_DSN_ID", AUD_MT6358_AUDIO_DIG_DSN_ID },
+          		{ "AUDIO_DIG_REV0",  AUD_MT6358_AUDIO_DIG_REV0 },
+          	};
+          	uint32_t value;
+          	size_t i;
+
+          	if (aud_pwrap_va == 0) {
+          		aud_pwrap_va = ml_io_map(AUD_PWRAP_PHYS, 0x1000);
+          	}
+          	if (aud_pwrap_va == 0) {
+          		printf("merlinx: audio: PWRAP could not be mapped\n");
+          		return;
+          	}
+          	for (i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+          		if (aud_pmic_read(regs[i].reg, &value)) {
+          			printf("merlinx: audio: MT6358 %s (%#x) = %#x\n", regs[i].name, regs[i].reg, value);
+          		} else {
+          			printf("merlinx: audio: MT6358 %s (%#x) read failed\n", regs[i].name, regs[i].reg);
+          		}
+          	}
+          }
+
           void
           redwood_merlinx_init(void)
           {
@@ -668,6 +754,10 @@ jobs:
           		if (!chg_init()) {
           			printf("merlinx: charger not started\n");
           		}
+          	}
+          	on = 0;
+          	if (PE_parse_boot_argn("merlinxaud", &on, sizeof(on)) && on) {
+          		aud_probe();
           	}
           }
           XNUEOF
@@ -765,7 +855,7 @@ jobs:
           # finds the Mali Metal driver. camtl=1 is NOT set: CoreAnimation stays on OpenGL ES
           # (Panfrost), because CoreAnimation's Metal path also needs QuartzCore's macOS
           # default.metallib, which is Apple's and not in this build.
-          ARGS="cpus=8 small_cores_after=0 buttons=2 mtk_cpufreq=3 a75_mhz=2000 a55_mhz=1800 mali=1 mali_mhz=1050 metal=1 fbscale=2 fbfit=1 fb_filter=1 fb_threads=4 fb_flip=1 fb_beat=0 vblur=0 aks_keys=1 mtkbatt=1 merlinxbl=1 merlinxchg=1 connsys_step=17 connsys_bt=2 touchscreen=3 touch_poll_us=2000 mtkcam_skel=1 mtk_usb=1 no_ext2=1"
+          ARGS="cpus=8 small_cores_after=0 buttons=2 mtk_cpufreq=3 a75_mhz=2000 a55_mhz=1800 mali=1 mali_mhz=1050 metal=1 fbscale=2 fbfit=1 fb_filter=1 fb_threads=4 fb_flip=1 fb_beat=0 vblur=0 aks_keys=1 mtkbatt=1 merlinxbl=1 merlinxchg=1 connsys_step=17 connsys_bt=2 touchscreen=3 touch_poll_us=2000 mtkcam_skel=1 mtk_usb=1 merlinxaud=1 no_ext2=1"
           bash mtkloader/build.sh -DXNU_CORES=8 -DXNU_VERBOSE=0 "-DXNU_EXTRA_ARGS=\"$ARGS\""
           python3 tools/chainboot.py stock_boot.img mtkloader/mtkloader.bin boot-ios.img payload.bin
           ARGS_HI=$(printf '%s' "$ARGS" | sed 's/fbscale=2/fbscale=3/')
