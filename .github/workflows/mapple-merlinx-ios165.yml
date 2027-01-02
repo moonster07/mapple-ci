@@ -36,8 +36,10 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends \
             build-essential git curl ca-certificates clang lld flex bison m4 perl patch \
             python3 python3-venv python3-pip xz-utils tar unzip zip autoconf automake libtool-bin \
-            uuid-dev llvm meson ninja-build pkg-config libtinfo6 zlib1g-dev 7zip
+            uuid-dev llvm meson ninja-build pkg-config libtinfo6 zlib1g-dev 7zip \
+            libheif-examples libheif-plugin-libde265 python3-pil python3-numpy
           clang --version | head -1
+          heif-convert --version 2>&1 | head -1 || true
           7z | head -2 || true
 
       - name: Theos Linux toolchain and iPhoneOS 16.5 SDK
@@ -105,7 +107,7 @@ jobs:
            * Charger (boot-arg merlinxchg=1): SMB1351 at 0x55 on i2c7, bit-banged on GPIO175 (SCL7) and
            * GPIO176 (SDA7) with their pull-ups; enable pin GPIO166 low (merlinx device tree:
            * enable-gpios = <&pio 166 GPIO_ACTIVE_LOW>). Initialisation is the mainline smb1351-charger
-           * driver's hw_init for the battery in the merlinx device tree: 1.8 A fast charge, 4.40 V float,
+           * driver's hw_init for the battery in the merlinx device tree: 1.2 A fast charge, 4.40 V float,
            * 500 mA precharge, 200 mA termination, 1.5 A input limit.
            */
           #include <kern/clock.h>
@@ -627,8 +629,9 @@ jobs:
           	(void)chg_masked(0x0e, 0x01, 0x01);     /* STAT pin static */
           	(void)chg_masked(0x11, 0x08, 0x00);     /* do not suspend on an SDP port */
           	(void)chg_masked(0x14, 0xc0, 0xc0);     /* adapter configuration */
-          	/* fast charge 1800 mA (index 4, bits 7:4), input limit 1500 mA (index 6, bits 3:0) */
-          	(void)chg_write(0x00, (uint8_t)((4 << 4) | 6));
+          	/* fast charge 1200 mA (index 1, bits 7:4), input limit 1500 mA (index 6, bits 3:0) --
+          	 * 1800 mA made the area around the USB port warm (about 38 C); 1200 mA charges slower but cooler */
+          	(void)chg_write(0x00, (uint8_t)((1 << 4) | 6));
           	/* float voltage 4.40 V: (4400 - 3500) / 20 = 45 */
           	(void)chg_masked(0x03, 0x3f, (uint8_t)45);
           	/* precharge 500 mA (index 3, bits 7:5), termination 200 mA (index 0, bits 4:2) */
@@ -744,11 +747,13 @@ jobs:
       - name: Build userland (root.apfs and system.apfs, about 2.5 GB)
         run: |
           cd "$RUNNER_TEMP/ym/userland"
-          export DRIVERS="softpipe,panfrost" GL=1 WIFID=1 RC=rc.launchd.aks
+          export DRIVERS="softpipe,panfrost" GL=1 METAL=1 WIFID=1 RC=rc.launchd.metalaks
           export MORE_JOBS="com.apple.bluetoothd com.apple.BlueTool com.apple.tccd com.apple.mobile.keybagd com.apple.nanoregistryd com.apple.nanoprefsyncd com.apple.mediaserverd com.apple.medialibraryd com.apple.FileProvider com.apple.searchd com.apple.assetsd com.apple.mobile.lockdown com.apple.timed"
           export OSLOG=""
           export LDID="$THEOS/toolchain/linux/iphone/bin/ldid"
           bash build.sh
+          echo "wallpapers in boot image: $(ls root/share/wallpapers 2>/dev/null | wc -l)"
+          ls -la root/lib/RedwoodMetal.bundle root/bin/metal_props root/bin/metal_drv_test 2>&1 || true
           ls -la root.apfs system.apfs
 
       - name: Pack the boot image (boot-ios.img)
@@ -756,7 +761,11 @@ jobs:
           cd "$RUNNER_TEMP/ym"
           K=xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837
           python3 xnuloader/mkpayload.py -o payload.bin "kernel=$K" "loader=prebuilt/loader.efi" "ramdisk=userland/root.apfs"
-          ARGS="cpus=8 small_cores_after=0 buttons=2 mtk_cpufreq=3 a75_mhz=2000 a55_mhz=1800 mali=1 mali_mhz=1050 fbscale=2 fbfit=1 fb_filter=1 fb_threads=4 fb_flip=1 fb_beat=0 vblur=0 aks_keys=1 mtkbatt=1 merlinxbl=1 merlinxchg=1 connsys_step=17 connsys_bt=2 touchscreen=3 touch_poll_us=2000 mtkcam_skel=1 mtk_usb=1 no_ext2=1"
+          # metal=1 lets metal_props name our RedwoodMetal bundle on IOAcceleratorES, so Metal.framework
+          # finds the Mali Metal driver. camtl=1 is NOT set: CoreAnimation stays on OpenGL ES
+          # (Panfrost), because CoreAnimation's Metal path also needs QuartzCore's macOS
+          # default.metallib, which is Apple's and not in this build.
+          ARGS="cpus=8 small_cores_after=0 buttons=2 mtk_cpufreq=3 a75_mhz=2000 a55_mhz=1800 mali=1 mali_mhz=1050 metal=1 fbscale=2 fbfit=1 fb_filter=1 fb_threads=4 fb_flip=1 fb_beat=0 vblur=0 aks_keys=1 mtkbatt=1 merlinxbl=1 merlinxchg=1 connsys_step=17 connsys_bt=2 touchscreen=3 touch_poll_us=2000 mtkcam_skel=1 mtk_usb=1 no_ext2=1"
           bash mtkloader/build.sh -DXNU_CORES=8 -DXNU_VERBOSE=0 "-DXNU_EXTRA_ARGS=\"$ARGS\""
           python3 tools/chainboot.py stock_boot.img mtkloader/mtkloader.bin boot-ios.img payload.bin
           ARGS_HI=$(printf '%s' "$ARGS" | sed 's/fbscale=2/fbscale=3/')
